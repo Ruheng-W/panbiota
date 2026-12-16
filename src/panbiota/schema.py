@@ -1,0 +1,252 @@
+"""Canonical AnnData slot contract and HDF5-safe append-only provenance ledger for PANBIOTA."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Mapping, Sequence
+
+# Canonical AnnData slot names
+COUNTS_LAYER = "counts"
+CLEAN_LAYER = "panbiota_clean"
+LATENT_KEY = "X_panbiota"
+EMBED_KEY = "X_meridian"
+CLUSTER_KEY = "panbiota_cluster"
+PSEUDOTIME_KEY = "panbiota_pseudotime"
+DOUBLET_PROB_KEY = "panbiota_doublet_prob"
+AMBIENT_FRAC_KEY = "panbiota_ambient_fraction"
+SPATIAL_DOMAIN_KEY = "panbiota_spatial_domain"
+DA_LFC_KEY = "panbiota_da_lfc"
+DA_FDR_KEY = "panbiota_da_fdr"
+DA_SIG_KEY = "panbiota_da_sig"
+DE_UNS_KEY = "panbiota_de"
+PROVENANCE_KEY = "panbiota"
+
+SCHEMA_VERSION = "0.1.0"
+
+LATENT_FALLBACK_ORDER = (
+    LATENT_KEY,
+    "X_meniscus",
+    "X_intaglio",
+    "X_solstice",
+    "X_pca",
+)
+
+EMBED_FALLBACK_ORDER = (
+    EMBED_KEY,
+    "X_umap",
+)
+
+CLEAN_LAYER_FALLBACK_ORDER = (
+    CLEAN_LAYER,
+    "meniscus_clean",
+    COUNTS_LAYER,
+)
+
+PSEUDOTIME_FALLBACK_ORDER = (
+    PSEUDOTIME_KEY,
+    "rheon_pseudotime",
+)
+
+
+def _h5_safe_value(val: Any) -> Any:
+    """Convert metadata values into strictly HDF5/h5ad-serializable primitives or dicts."""
+    if val is None:
+        return "none"
+    if isinstance(val, (bool, int, float, str)):
+        return val
+    if isinstance(val, (list, tuple)):
+        return [str(x) for x in val]
+    if isinstance(val, Mapping):
+        return {str(k): _h5_safe_value(v) for k, v in val.items()}
+    return str(val)
+
+
+def ensure_counts_layer(adata: Any, layer: str | None = None) -> str:
+    """Ensure raw counts are preserved in `adata.layers['counts']` without overwriting an existing layer."""
+    if layer is not None:
+        if layer not in adata.layers:
+            raise KeyError(f"Layer {layer!r} not found in adata.layers {list(adata.layers.keys())}.")
+        return layer
+    if COUNTS_LAYER not in adata.layers:
+        adata.layers[COUNTS_LAYER] = adata.X.copy() if hasattr(adata.X, "copy") else adata.X
+    return COUNTS_LAYER
+
+
+def resolve_latent(adata: Any, use_rep: str | None = None, *, allow_X: bool = True) -> str:
+    """Resolve the upstream canonical latent representation key in `adata.obsm`."""
+    if use_rep is not None:
+        if use_rep == "X":
+            return "X"
+        if use_rep not in adata.obsm:
+            raise KeyError(
+                f"Representation {use_rep!r} not found in adata.obsm {list(adata.obsm.keys())}."
+            )
+        return use_rep
+    for cand in LATENT_FALLBACK_ORDER:
+        if cand in adata.obsm:
+            return cand
+    if allow_X:
+        return "X"
+    raise ValueError(
+        "No latent representation found in adata.obsm "
+        f"(checked {', '.join(LATENT_FALLBACK_ORDER)}). Run `pb.pp(adata)` or pass `use_rep=...`."
+    )
+
+
+def resolve_embedding(adata: Any, embedding_key: str | None = None) -> str | None:
+    """Resolve a 2D/3D manifold embedding key in `adata.obsm`, or None if absent."""
+    if embedding_key is not None:
+        if embedding_key not in adata.obsm:
+            raise KeyError(
+                f"Embedding {embedding_key!r} not found in adata.obsm {list(adata.obsm.keys())}."
+            )
+        return embedding_key
+    for cand in EMBED_FALLBACK_ORDER:
+        if cand in adata.obsm:
+            return cand
+    return None
+
+
+def resolve_counts_layer(adata: Any, layer: str | None = None) -> str | None:
+    """Resolve raw count layer (`'counts'` if present, else None meaning `adata.X`)."""
+    if layer is not None:
+        if layer not in adata.layers:
+            raise KeyError(f"Layer {layer!r} not found in adata.layers {list(adata.layers.keys())}.")
+        return layer
+    if COUNTS_LAYER in adata.layers:
+        return COUNTS_LAYER
+    return None
+
+
+def resolve_clean_layer(adata: Any, layer: str | None = None) -> str | None:
+    """Resolve denoised/clean expression layer for downstream GRN or visualization."""
+    if layer is not None:
+        if layer not in adata.layers:
+            raise KeyError(f"Layer {layer!r} not found in adata.layers {list(adata.layers.keys())}.")
+        return layer
+    for cand in CLEAN_LAYER_FALLBACK_ORDER:
+        if cand in adata.layers:
+            return cand
+    return None
+
+
+def resolve_pseudotime(adata: Any, pseudotime: str | Any | None = None) -> str | Any | None:
+    """Resolve canonical pseudotime obs key or array if available."""
+    if pseudotime is not None:
+        return pseudotime
+    for cand in PSEUDOTIME_FALLBACK_ORDER:
+        if cand in adata.obs.columns:
+            return cand
+    return None
+
+
+def record_step(
+    adata: Any,
+    *,
+    step: str,
+    package: str,
+    version: str,
+    inputs: Mapping[str, Any],
+    outputs: Sequence[str],
+    elapsed_s: float,
+    slots_written: Mapping[str, str] | None = None,
+    extra_meta: Mapping[str, Any] | None = None,
+) -> Dict[str, Any]:
+    """Append an HDF5/h5ad-safe provenance record to `adata.uns['panbiota']['history']`."""
+    from . import __version__
+
+    root = adata.uns.get(PROVENANCE_KEY)
+    if not isinstance(root, dict):
+        root = {}
+        adata.uns[PROVENANCE_KEY] = root
+
+    root["schema_version"] = SCHEMA_VERSION
+    root["panbiota_version"] = __version__
+
+    slots = root.get("slots")
+    if not isinstance(slots, dict):
+        slots = {}
+        root["slots"] = slots
+    if slots_written:
+        for slot_role, slot_path in slots_written.items():
+            slots[str(slot_role)] = str(slot_path)
+
+    history = root.get("history")
+    if not isinstance(history, dict):
+        history = {}
+        root["history"] = history
+
+    step_idx = len(history)
+    entry_key = f"{step_idx:04d}_{step}"
+    entry: Dict[str, Any] = {
+        "index": int(step_idx),
+        "step": str(step),
+        "package": str(package),
+        "version": str(version),
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "elapsed_s": float(round(elapsed_s, 4)),
+        "inputs": _h5_safe_value(inputs),
+        "outputs": [str(o) for o in outputs],
+    }
+    if extra_meta:
+        entry["meta"] = _h5_safe_value(extra_meta)
+
+    history[entry_key] = entry
+    return entry
+
+
+def get_history(adata: Any) -> List[Dict[str, Any]]:
+    """Return the append-only PANBIOTA provenance log as an ordered list of step dicts."""
+    root = adata.uns.get(PROVENANCE_KEY, {})
+    history = root.get("history", {}) if isinstance(root, dict) else {}
+    if isinstance(history, dict):
+        items = [dict(v) for _, v in sorted(history.items(), key=lambda kv: kv[0])]
+        return items
+    if isinstance(history, list):
+        return [dict(x) for x in history]
+    return []
+
+
+def summarize_anndata(adata: Any) -> Dict[str, Any]:
+    """Inspect canonical PANBIOTA slots and provenance history present on an AnnData object."""
+    present_layers = [k for k in (COUNTS_LAYER, CLEAN_LAYER) if k in adata.layers]
+    present_obsm = [k for k in (LATENT_KEY, EMBED_KEY) if k in adata.obsm]
+    present_obs = [
+        k
+        for k in (
+            CLUSTER_KEY,
+            PSEUDOTIME_KEY,
+            DOUBLET_PROB_KEY,
+            AMBIENT_FRAC_KEY,
+            SPATIAL_DOMAIN_KEY,
+            DA_LFC_KEY,
+            DA_FDR_KEY,
+            DA_SIG_KEY,
+        )
+        if k in adata.obs.columns
+    ]
+    history = get_history(adata)
+    return {
+        "n_obs": int(adata.n_obs),
+        "n_vars": int(adata.n_vars),
+        "layers": present_layers,
+        "obsm": present_obsm,
+        "obs": present_obs,
+        "has_de": DE_UNS_KEY in adata.uns,
+        "n_history_steps": len(history),
+        "steps": [f"{h.get('step')} ({h.get('package')} {h.get('version')})" for h in history],
+    }
+
+
+def sanitize_uns_for_h5ad(obj: Any) -> Any:
+    """Recursively ensure nested dicts/lists inside `adata.uns` are strictly HDF5/h5ad-serializable.
+
+    Leaves NumPy arrays, pandas DataFrames, and scalar primitives untouched; converts lists of
+    mappings (which h5py rejects with TypeError) into zero-indexed dicts.
+    """
+    if isinstance(obj, Mapping):
+        return {str(k): sanitize_uns_for_h5ad(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        if any(isinstance(x, (Mapping, list, tuple)) for x in obj):
+            return {f"item_{i}": sanitize_uns_for_h5ad(v) for i, v in enumerate(obj)}
+        return list(obj)
+    return obj

@@ -1,0 +1,392 @@
+"""One-line canonical end-to-end pipelines across single-cell, spatial, ATAC, and genomics."""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Dict, Optional, Sequence, Tuple
+
+from . import genomics as _genomics
+from . import sc as _sc
+
+
+def _read_fasta_dict(path: str | Path) -> Dict[str, str]:
+    seqs: Dict[str, str] = {}
+    cur_id: str | None = None
+    chunks: list[str] = []
+    with open(path, "r", encoding="utf-8") as fh:
+        for raw in fh:
+            line = raw.strip()
+            if not line:
+                continue
+            if line.startswith(">"):
+                if cur_id is not None:
+                    seqs[cur_id] = "".join(chunks)
+                cur_id = line[1:].split()[0]
+                chunks = []
+            else:
+                chunks.append(line)
+        if cur_id is not None:
+            seqs[cur_id] = "".join(chunks)
+    return seqs
+
+
+def _parse_parallax_hit(hit: Any) -> Tuple[str | None, str | None]:
+    """Parse `(query_id, target_id)` from a PARALLAX BLAST6 TSV line (or structured hit)."""
+    if isinstance(hit, str):
+        parts = hit.rstrip("\r\n").split("\t")
+        if len(parts) >= 2:
+            return parts[0].strip(), parts[1].strip()
+        return None, None
+    if isinstance(hit, (list, tuple)) and len(hit) >= 2:
+        return str(hit[0]), str(hit[1])
+    if isinstance(hit, dict):
+        q = hit.get("qseqid") or hit.get("query") or hit.get("query_id")
+        t = hit.get("sseqid") or hit.get("target") or hit.get("target_id")
+        return (str(q) if q is not None else None), (str(t) if t is not None else None)
+    q = getattr(hit, "query_id", None)
+    t = getattr(hit, "target_id", None)
+    return (str(q) if q is not None else None), (str(t) if t is not None else None)
+
+
+def run_scrna(
+    adata: Any,
+    *,
+    batch_key: str | None = None,
+    condition: str | None = None,
+    donor: str | None = None,
+    sample_key: str | None = None,
+    formula: str | None = None,
+    contrast: Any | None = None,
+    tfs: Optional[Sequence[str | int]] = None,
+    run_traj: bool = True,
+    run_da: bool = True,
+    run_de: bool = True,
+    run_grn: bool = False,
+    test_intrinsic: bool = False,
+    device: str = "auto",
+    seed: int = 0,
+    copy: bool = False,
+) -> Any:
+    """Run the zero-tuning scRNA-seq stack in a single call.
+
+    Chains ``pp`` (Meniscus) -> ``embed`` (MERIDIAN) -> ``cluster`` (FISSURE) -> ``traj`` (Rheon),
+    plus ``da`` (Fulcrum) & ``de`` (Isocline) when ``condition``/``formula`` and ``donor``/``sample_key``
+    are supplied, and ``grn`` (Nomos) when ``tfs`` is given or ``run_grn=True``.
+    """
+    has_factor = condition is not None or formula is not None
+    has_rep = donor is not None or sample_key is not None
+    if has_factor and not has_rep:
+        raise ValueError("`condition`/`formula` requires `donor` (or `sample_key`) for donor-aware DA/DE.")
+    if has_rep and not has_factor and (run_da or run_de):
+        raise ValueError("`donor`/`sample_key` requires `condition` or `formula` for donor-aware DA/DE.")
+    if has_factor and has_rep and run_de and formula is not None and condition is None and contrast is None:
+        raise ValueError("`formula` without `condition` requires an explicit `contrast` when `run_de=True`.")
+
+    target = adata.copy() if copy else adata
+
+    _sc.pp(target, batch_key=batch_key, device=device, seed=seed, copy=False)
+    _sc.embed(target, device=device, seed=seed, copy=False)
+    _sc.cluster(target, device=device, copy=False)
+
+    if run_traj:
+        _sc.traj(target, device=device, random_state=seed, copy=False)
+
+    has_design = has_factor and has_rep
+    if has_design and run_da:
+        da_contrast = contrast if isinstance(contrast, str) else None
+        _sc.da(
+            target,
+            condition=condition,
+            donor=donor,
+            sample_key=sample_key,
+            design=formula,
+            contrast=da_contrast,
+            test_intrinsic=test_intrinsic,
+            device=device,
+            seed=seed,
+            copy=False,
+        )
+
+    if has_design and run_de:
+        _sc.de(
+            target,
+            donor=donor,
+            donor_key=sample_key,
+            condition=condition,
+            formula=formula,
+            contrast=contrast,
+            backend="cpu" if device == "cpu" else "auto",
+            copy=False,
+        )
+
+    if tfs is not None or run_grn:
+        _sc.grn(target, tf_names=tfs, device=device, seed=seed, copy=False)
+
+    return target
+
+
+def run_spatial(
+    adata: Any,
+    *,
+    spatial_key: str = "spatial",
+    n_domains: int | None = None,
+    run_svgs: bool = True,
+    lr_pairs: list[dict | tuple] | None = None,
+    run_embed: bool = True,
+    device: str = "auto",
+    operator: str = "auto",
+    seed: int = 0,
+    copy: bool = False,
+) -> Any:
+    """Run the spatial transcriptomics pipeline: SOLSTICE domains/SVGs/signaling (+ optional MERIDIAN)."""
+    target = adata.copy() if copy else adata
+    _sc.spatial(
+        target,
+        spatial_key=spatial_key,
+        n_domains=n_domains,
+        run_svgs=run_svgs,
+        lr_pairs=lr_pairs,
+        device=device,
+        operator=operator,
+        seed=seed,
+        copy=False,
+    )
+    if run_embed:
+        _sc.embed(target, use_rep="X_solstice", device=device, seed=seed, copy=False)
+    return target
+
+
+def run_atac(
+    adata: Any | None = None,
+    *,
+    frag_path: str | Path | None = None,
+    barcodes: Sequence[str] | None = None,
+    chrom_sizes: Dict[str, int] | None = None,
+    fasta_path: str | Path | None = None,
+    run_embed: bool = True,
+    run_cluster: bool = True,
+    device: str = "auto",
+    seed: int = 0,
+    copy: bool = False,
+    **atac_kwargs: Any,
+) -> Any:
+    """Run the peak-free scATAC pipeline: INTAGLIO -> MERIDIAN -> FISSURE."""
+    target = _sc.atac(
+        adata,
+        frag_path=frag_path,
+        barcodes=barcodes,
+        chrom_sizes=chrom_sizes,
+        fasta_path=fasta_path,
+        device=device,
+        seed=seed,
+        copy=copy,
+        **atac_kwargs,
+    )
+    if run_embed:
+        _sc.embed(target, device=device, seed=seed, copy=False)
+    if run_cluster:
+        _sc.cluster(target, device=device, copy=False)
+    return target
+
+
+def run_genomics(
+    workflow: str,
+    **kwargs: Any,
+) -> Any:
+    """Run a canonical multi-tool genomics or sequence-to-tree workflow.
+
+    Supported workflows:
+      - ``"genome_to_tree"``: ``SCANSION`` (gene prediction) -> ``PARALLAX`` (homology search)
+        -> ``CLADON`` (structure-aware MSA & phylogenetic tree of query + matched DB homologs).
+      - ``"fastq_to_scrna"``: ``VERNIER`` (mapping & quantification) -> ``run_scrna``.
+      - ``"rna_to_tree"``: ``WEFT`` (isoform assembly) -> ``PARALLAX`` (blastx) -> ``CLADON`` (MSA & tree).
+      - ``"reads_to_annotated_genome"``: ``Carina`` (genome assembly) -> ``SCANSION`` (gene annotation).
+    """
+    if workflow == "fastq_to_scrna":
+        fastq_paths = kwargs.pop("fastq_paths")
+        map_keys = (
+            "index_path", "fasta_path", "gtf_path", "save_index_path",
+            "chemistry", "protocol_strand", "whitelist", "max_reads", "out_sam", "n_threads",
+        )
+        map_kwargs = {k: kwargs.pop(k) for k in map_keys if k in kwargs}
+        adata = _genomics.map(fastq_paths, **map_kwargs)
+        return run_scrna(adata, **kwargs)
+
+    if workflow == "genome_to_tree":
+        genome_fasta = Path(kwargs.pop("genome_fasta"))
+        protein_db = Path(kwargs.pop("protein_db"))
+        out_dir = Path(kwargs.pop("out_dir"))
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        device = kwargs.pop("device", "auto")
+        evalue = float(kwargs.pop("evalue", 1e-3))
+        max_seqs_for_tree = int(kwargs.pop("max_seqs_for_tree", 20))
+        threads = int(kwargs.pop("threads", 0))
+        fdr = float(kwargs.pop("fdr", 0.05))
+        run_null_calibration = bool(kwargs.pop("run_null_calibration", True))
+
+        gff3_path = out_dir / "scansion_genes.gff3"
+        prot_path = out_dir / "scansion_proteins.faa"
+        tsv_path = out_dir / "parallax_hits.tsv"
+        idx_dir = out_dir / "parallax_index"
+
+        ann = _genomics.annotate(
+            genome_fasta,
+            output_gff3=gff3_path,
+            output_proteins=prot_path,
+            fdr=fdr,
+            threads=threads,
+        )
+        hits = _genomics.search(
+            prot_path,
+            protein_db,
+            mode="blastp",
+            out_tsv=tsv_path,
+            index_dir=idx_dir,
+            device=device,
+            evalue=evalue,
+        )
+
+        pred_seqs = _read_fasta_dict(prot_path) if prot_path.exists() else {}
+        db_seqs = _read_fasta_dict(protein_db)
+
+        # Group matched DB homologs by predicted query protein and pick the query with the most homologs.
+        hits_by_query: Dict[str, list[str]] = {}
+        for h in hits or []:
+            hq, ht = _parse_parallax_hit(h)
+            if hq and ht and hq in pred_seqs and ht in db_seqs:
+                bucket = hits_by_query.setdefault(hq, [])
+                if ht not in bucket:
+                    bucket.append(ht)
+
+        selected_records: list[tuple[str, str]] = []
+        if hits_by_query:
+            best_q = max(hits_by_query, key=lambda q: len(hits_by_query[q]))
+            selected_records.append((f"query_{best_q}", pred_seqs[best_q]))
+            for ht in hits_by_query[best_q]:
+                if len(selected_records) >= max_seqs_for_tree:
+                    break
+                selected_records.append((ht, db_seqs[ht]))
+
+        msa_res = None
+        tree_res = None
+        if len(selected_records) >= 3:
+            msa_res, tree_res = _genomics.align_and_tree(
+                selected_records,
+                alphabet="protein",
+                device=device,
+                run_null_calibration=run_null_calibration,
+            )
+            msa_res.to_fasta(str(out_dir / "cladon_msa.faa"))
+            (out_dir / "cladon_tree.nwk").write_text(tree_res.newick + "\n", encoding="utf-8")
+
+        return {
+            "annotation": ann,
+            "proteins_fasta": prot_path,
+            "hits": hits,
+            "hits_tsv": tsv_path,
+            "msa": msa_res,
+            "tree": tree_res,
+            "selected_sequences": len(selected_records),
+        }
+
+    if workflow == "rna_to_tree":
+        inputs = kwargs.pop("inputs")
+        protein_db = Path(kwargs.pop("protein_db"))
+        out_dir = Path(kwargs.pop("out_dir"))
+        out_dir.mkdir(parents=True, exist_ok=True)
+        device = kwargs.pop("device", "auto")
+        evalue = float(kwargs.pop("evalue", 1e-3))
+        max_seqs_for_tree = int(kwargs.pop("max_seqs_for_tree", 20))
+        run_null_calibration = bool(kwargs.pop("run_null_calibration", True))
+        mode = kwargs.get("mode", "auto")
+
+        first = inputs if isinstance(inputs, (str, Path)) else (inputs[0] if inputs else "")
+        is_ref_mode = mode == "reference" or (
+            mode == "auto" and str(first).lower().endswith((".bam", ".sam", ".cram"))
+        )
+
+        tx_fasta = out_dir / "weft_transcripts.fa"
+        if is_ref_mode:
+            if kwargs.get("ref_fasta") is None:
+                raise ValueError(
+                    "`rna_to_tree` with BAM/SAM inputs requires `ref_fasta` so WEFT can emit transcript sequences."
+                )
+            tx_gtf = out_dir / "weft_transcripts.gtf"
+            asm_res = _genomics.assemble_transcriptome(
+                inputs, tx_gtf, out_fasta=tx_fasta, **kwargs
+            )
+        else:
+            asm_res = _genomics.assemble_transcriptome(inputs, tx_fasta, **kwargs)
+
+        tsv_path = out_dir / "parallax_blastx.tsv"
+        hits = _genomics.search(
+            tx_fasta,
+            protein_db,
+            mode="blastx",
+            out_tsv=tsv_path,
+            index_dir=out_dir / "parallax_index",
+            device=device,
+            evalue=evalue,
+        )
+        db_seqs = _read_fasta_dict(protein_db)
+        # Group matched DB homologs by query transcript so unrelated gene families are never mixed.
+        hits_by_query: Dict[str, list[str]] = {}
+        for h in hits or []:
+            hq, ht = _parse_parallax_hit(h)
+            if hq and ht and ht in db_seqs:
+                bucket = hits_by_query.setdefault(hq, [])
+                if ht not in bucket:
+                    bucket.append(ht)
+        matched_ids: list[str] = []
+        if hits_by_query:
+            best_q = max(hits_by_query, key=lambda q: len(hits_by_query[q]))
+            matched_ids = hits_by_query[best_q][:max_seqs_for_tree]
+        msa_res, tree_res = (None, None)
+        if len(matched_ids) >= 3:
+            msa_res, tree_res = _genomics.align_and_tree(
+                [(tid, db_seqs[tid]) for tid in matched_ids],
+                alphabet="protein",
+                device=device,
+                run_null_calibration=run_null_calibration,
+            )
+            msa_res.to_fasta(str(out_dir / "cladon_msa.faa"))
+            (out_dir / "cladon_tree.nwk").write_text(tree_res.newick + "\n", encoding="utf-8")
+        return {
+            "assembly": asm_res,
+            "transcripts_fasta": tx_fasta,
+            "hits": hits,
+            "hits_tsv": tsv_path,
+            "msa": msa_res,
+            "tree": tree_res,
+            "selected_sequences": len(matched_ids),
+        }
+
+    if workflow == "reads_to_annotated_genome":
+        reads = kwargs.pop("reads")
+        out_dir = Path(kwargs.pop("out_dir"))
+        out_dir.mkdir(parents=True, exist_ok=True)
+        reads2 = kwargs.pop("reads2", None)
+        threads = kwargs.pop("threads", None)
+        fdr = float(kwargs.pop("fdr", 0.05))
+        contigs_fa = out_dir / "carina_contigs.fa"
+        asm = _genomics.assemble_genome(
+            reads=reads,
+            out_fasta=contigs_fa,
+            reads2=reads2,
+            out_gfa=out_dir / "carina_graph.gfa",
+            out_stats=out_dir / "carina_stats.json",
+            threads=threads,
+        )
+        ann = _genomics.annotate(
+            contigs_fa,
+            output_gff3=out_dir / "scansion_genes.gff3",
+            output_proteins=out_dir / "scansion_proteins.faa",
+            fdr=fdr,
+            threads=int(threads or 0),
+        )
+        return {"assembly": asm, "annotation": ann, "contigs_fasta": contigs_fa}
+
+    raise ValueError(
+        f"Unknown genomics workflow {workflow!r}; expected one of "
+        "'genome_to_tree', 'fastq_to_scrna', 'rna_to_tree', 'reads_to_annotated_genome'."
+    )

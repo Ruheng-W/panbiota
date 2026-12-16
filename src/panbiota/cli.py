@@ -1,0 +1,147 @@
+"""Command-line interface for PANBIOTA (`panbiota doctor`, `run-scrna`, `run-spatial`, `info`)."""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from typing import Sequence
+
+from . import __version__
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    from ._doctor import collect_doctor_report, format_doctor_table
+
+    report = collect_doctor_report(check_accel=not args.no_accel)
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(format_doctor_table(report))
+    return 0
+
+
+def _cmd_info(args: argparse.Namespace) -> int:
+    import anndata as ad
+    from .schema import summarize_anndata
+
+    adata = ad.read_h5ad(args.h5ad)
+    summary = summarize_anndata(adata)
+    if args.json:
+        print(json.dumps(summary, indent=2))
+    else:
+        print(f"AnnData: {summary['n_obs']:,} obs x {summary['n_vars']:,} vars")
+        print(f"  layers: {', '.join(summary['layers']) or 'none'}")
+        print(f"  obsm:   {', '.join(summary['obsm']) or 'none'}")
+        print(f"  obs:    {', '.join(summary['obs']) or 'none'}")
+        print(f"  DE:     {'present' if summary['has_de'] else 'none'}")
+        print(f"  history ({summary['n_history_steps']} steps):")
+        for idx, step in enumerate(summary["steps"], 1):
+            print(f"    {idx}. {step}")
+    return 0
+
+
+def _cmd_run_scrna(args: argparse.Namespace) -> int:
+    import anndata as ad
+    from .pipelines import run_scrna
+
+    adata = ad.read_h5ad(args.input)
+    tfs = [t.strip() for t in args.tfs.split(",") if t.strip()] if args.tfs else None
+    run_scrna(
+        adata,
+        batch_key=args.batch_key,
+        condition=args.condition,
+        donor=args.donor,
+        sample_key=args.sample_key,
+        formula=args.formula,
+        contrast=args.contrast,
+        tfs=tfs,
+        run_traj=not args.no_traj,
+        run_grn=args.run_grn,
+        device=args.device,
+        seed=args.seed,
+        copy=False,
+    )
+    adata.write_h5ad(args.output)
+    print(f"Wrote processed scRNA-seq AnnData to {args.output}")
+    return 0
+
+
+def _cmd_run_spatial(args: argparse.Namespace) -> int:
+    import anndata as ad
+    from .pipelines import run_spatial
+
+    adata = ad.read_h5ad(args.input)
+    run_spatial(
+        adata,
+        spatial_key=args.spatial_key,
+        n_domains=args.n_domains,
+        run_svgs=not args.no_svgs,
+        run_embed=not args.no_embed,
+        device=args.device,
+        seed=args.seed,
+        copy=False,
+    )
+    adata.write_h5ad(args.output)
+    print(f"Wrote processed spatial AnnData to {args.output}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="panbiota",
+        description="PANBIOTA: unified zero-tuning computational biology ecosystem & canonical workflow CLI.",
+    )
+    parser.add_argument("--version", action="version", version=f"panbiota {__version__}")
+    sub = parser.add_subparsers(dest="command")
+
+    p_doc = sub.add_parser("doctor", help="Inspect installed backends, versions, acceleration & install hints.")
+    p_doc.add_argument("--json", action="store_true", help="Emit structured JSON instead of a table.")
+    p_doc.add_argument("--no-accel", action="store_true", help="Skip GPU/native acceleration probes.")
+    p_doc.set_defaults(func=_cmd_doctor)
+
+    p_info = sub.add_parser("info", help="Inspect canonical PANBIOTA slots and provenance history in an .h5ad.")
+    p_info.add_argument("h5ad", help="Path to an .h5ad file.")
+    p_info.add_argument("--json", action="store_true", help="Emit JSON summary.")
+    p_info.set_defaults(func=_cmd_info)
+
+    p_sc = sub.add_parser("run-scrna", help="Run the end-to-end zero-tuning scRNA-seq pipeline on an .h5ad.")
+    p_sc.add_argument("input", help="Input raw-count .h5ad path.")
+    p_sc.add_argument("-o", "--output", required=True, help="Output .h5ad path.")
+    p_sc.add_argument("--batch-key", default=None, help="Batch column in adata.obs.")
+    p_sc.add_argument("--condition", default=None, help="Condition column for DA/DE.")
+    p_sc.add_argument("--donor", default=None, help="Donor/replicate column for DA/DE.")
+    p_sc.add_argument("--sample-key", default=None, help="Explicit sample column for DA/DE.")
+    p_sc.add_argument("--formula", default=None, help="Explicit patsy design formula.")
+    p_sc.add_argument("--contrast", default=None, help="Explicit contrast column/term for DA/DE.")
+    p_sc.add_argument("--tfs", default=None, help="Comma-separated TF names for Nomos GRN.")
+    p_sc.add_argument("--no-traj", action="store_true", help="Skip Rheon trajectory inference.")
+    p_sc.add_argument("--run-grn", action="store_true", help="Run Nomos GRN inference.")
+    p_sc.add_argument("--device", default="auto", help="Compute device (auto, cpu, cuda).")
+    p_sc.add_argument("--seed", type=int, default=0, help="Random seed.")
+    p_sc.set_defaults(func=_cmd_run_scrna)
+
+    p_sp = sub.add_parser("run-spatial", help="Run the end-to-end SOLSTICE spatial pipeline on an .h5ad.")
+    p_sp.add_argument("input", help="Input spatial .h5ad path.")
+    p_sp.add_argument("-o", "--output", required=True, help="Output .h5ad path.")
+    p_sp.add_argument("--spatial-key", default="spatial", help="Coordinate key in adata.obsm.")
+    p_sp.add_argument("--n-domains", type=int, default=None, help="Optional domain count (default: auto).")
+    p_sp.add_argument("--no-svgs", action="store_true", help="Skip spatially variable gene testing.")
+    p_sp.add_argument("--no-embed", action="store_true", help="Skip MERIDIAN 2D embedding.")
+    p_sp.add_argument("--device", default="auto", help="Compute device (auto, cpu, cuda).")
+    p_sp.add_argument("--seed", type=int, default=0, help="Random seed.")
+    p_sp.set_defaults(func=_cmd_run_spatial)
+
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not hasattr(args, "func"):
+        parser.print_help()
+        return 0
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

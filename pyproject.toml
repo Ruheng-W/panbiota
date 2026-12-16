@@ -1,0 +1,121 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "panbiota"
+version = "0.1.0"
+description = "PANBIOTA: Unified zero-tuning computational biology ecosystem and canonical AnnData/sequence workflow layer across 16 methods."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+authors = [
+    { name = "Alexander Tarashansky", email = "atarashansky@openevidence.com" },
+]
+keywords = [
+    "bioinformatics",
+    "single-cell",
+    "genomics",
+    "spatial-transcriptomics",
+    "anndata",
+    "phylogenetics",
+    "computational-biology",
+    "zero-tuning",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+]
+dependencies = [
+    "anndata>=0.10",
+    "numpy>=1.24",
+    "scipy>=1.11",
+    "pandas>=2.0",
+]
+
+[project.optional-dependencies]
+core-live = [
+    "meniscus-sc>=0.5.0",
+    "meridian-embed>=0.6.0",
+    "fissure-cluster>=0.4.1",
+    "rheon-sc>=0.4.0",
+    "fulcrum-sc>=0.5.0",
+    "nomos-grn>=1.4.0",
+    "solstice-spatial>=0.5.0",
+    "parallax-align>=0.7.0",
+]
+sc = [
+    "meniscus-sc>=0.5.0",
+    "meridian-embed>=0.6.0",
+    "fissure-cluster>=0.4.1",
+    "rheon-sc>=0.4.0",
+    "fulcrum-sc>=0.5.0",
+    "nomos-grn>=1.4.0",
+    "solstice-spatial>=0.5.0",
+    "isocline>=0.1.0",
+    "intaglio-atac>=0.1.0",
+    "vernier-sc>=0.2.0",
+]
+genomics = [
+    "parallax-align>=0.7.0",
+    "vernier-sc>=0.2.0",
+    "weft-asm>=0.2.0",
+    "chiasm>=1.1.0",
+    "cladon>=1.0.0",
+    "scansion>=1.0.0",
+    "carina-asm>=0.2.0",
+]
+explore = [
+    "orrery-sc>=0.1.0",
+]
+all = [
+    "meniscus-sc>=0.5.0",
+    "meridian-embed>=0.6.0",
+    "fissure-cluster>=0.4.1",
+    "rheon-sc>=0.4.0",
+    "fulcrum-sc>=0.5.0",
+    "nomos-grn>=1.4.0",
+    "solstice-spatial>=0.5.0",
+    "parallax-align>=0.7.0",
+    "isocline>=0.1.0",
+    "intaglio-atac>=0.1.0",
+    "vernier-sc>=0.2.0",
+    "weft-asm>=0.2.0",
+    "chiasm>=1.1.0",
+    "cladon>=1.0.0",
+    "scansion>=1.0.0",
+    "carina-asm>=0.2.0",
+    "orrery-sc>=0.1.0",
+]
+gpu = [
+    "torch>=2.1",
+]
+dev = [
+    "pytest>=8.0",
+    "build>=1.2",
+    "twine>=5.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/openevidence/panbiota"
+Repository = "https://github.com/openevidence/panbiota"
+Issues = "https://github.com/openevidence/panbiota/issues"
+
+[project.scripts]
+panbiota = "panbiota.cli:main"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
