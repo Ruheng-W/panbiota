@@ -40,10 +40,14 @@ pip install "panbiota[all]"
 
 # Domain-specific extras
 pip install "panbiota[core-live]" # Core 8 methods (Meniscus, MERIDIAN, FISSURE, Rheon, Fulcrum, Nomos, SOLSTICE, PARALLAX)
+pip install "panbiota[scrna]"     # Single-cell RNA-seq stack (7 methods)
+pip install "panbiota[spatial]"   # Spatial transcriptomics (SOLSTICE + MERIDIAN)
 pip install "panbiota[sc]"        # Full single-cell, spatial & ATAC stack (10 methods)
 pip install "panbiota[genomics]"  # Read mapping, assembly, variants, annotation, homology & phylogeny (7 methods)
 pip install "panbiota[explore]"   # Optional Orrery billion-scale observatory
 ```
+
+*Note: some genomics backends installed via `[genomics]` or `[all]` compile native C++20 extensions on platforms without prebuilt wheels and require `g++` or `clang++` (`panbiota doctor` reports any tool needing a C++ compiler).*
 
 Inspect your environment at any time with:
 

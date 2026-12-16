@@ -159,3 +159,48 @@ def test_doctor_and_cli(capsys, tmp_path: Path):
     info_json = json.loads(capsys.readouterr().out)
     assert info_json["n_obs"] == 4
     assert info_json["n_history_steps"] == 1
+
+
+def test_schema_write_h5ad_handles_nullable_strings_and_restores_setting(tmp_path: Path):
+    """schema.write_h5ad must succeed on nullable string arrays where plain write_h5ad fails, and restore settings."""
+    idx = [f"c{i}" for i in range(4)]
+    adata = ad.AnnData(
+        X=np.ones((4, 3), dtype=np.float32),
+        obs=pd.DataFrame(
+            {"label": pd.Series(["c0_val", "c1_val", None, "c3_val"], index=idx, dtype="string")},
+            index=idx,
+        ),
+        var=pd.DataFrame(index=["g0", "g1", "g2"]),
+    )
+    adata.uns["nullable_names"] = pd.array(["a", None, "b"], dtype="string")
+
+    settings = getattr(ad, "settings", None)
+    has_flag = settings is not None and hasattr(settings, "allow_write_nullable_strings")
+    prev = getattr(settings, "allow_write_nullable_strings", None) if has_flag else None
+    try:
+        if has_flag:
+            settings.allow_write_nullable_strings = False
+            # Confirm plain adata.write_h5ad fails under this setting so the test is non-vacuous.
+            with pytest.raises(Exception, match="allow_write_nullable_strings"):
+                adata.write_h5ad(tmp_path / "plain_fail.h5ad")
+        out_p = tmp_path / "nullable_str.h5ad"
+        schema.write_h5ad(adata, out_p)
+        assert out_p.is_file()
+        if has_flag:
+            assert settings.allow_write_nullable_strings is False
+        reloaded = ad.read_h5ad(out_p)
+        assert reloaded.shape == (4, 3)
+    finally:
+        if has_flag:
+            settings.allow_write_nullable_strings = prev
+
+
+def test_doctor_reports_needs_cpp_compiler_without_binary_or_cxx():
+    from panbiota._doctor import _probe_tool_accel
+
+    spec = pb.TOOLS_BY_KEY["assemble_genome"]
+    fake_pkg = mock.MagicMock(submodule_search_locations=[])
+    with mock.patch("panbiota._doctor.importlib.util.find_spec", return_value=fake_pkg), \
+         mock.patch("panbiota._doctor.shutil.which", return_value=None), \
+         mock.patch.dict("os.environ", {}, clear=True):
+        assert _probe_tool_accel(spec, "CPU") == "needs C++ compiler"

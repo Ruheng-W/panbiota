@@ -10,6 +10,12 @@ from ._registry import load_backend
 from . import schema
 
 
+def _is_paired_fastq_spec(
+    fastq_paths: Union[str, Path, Sequence[str | Path], Tuple[Sequence[str | Path], Sequence[str | Path]]]
+) -> bool:
+    return isinstance(fastq_paths, (list, tuple)) and len(fastq_paths) == 2
+
+
 def map(
     fastq_paths: Union[str, Path, Sequence[str | Path], Tuple[Sequence[str | Path], Sequence[str | Path]]],
     *,
@@ -21,13 +27,16 @@ def map(
     protocol_strand: str = "auto",
     whitelist: set[str] | None = None,
     max_reads: int = 0,
-    out_sam: str | Path = "",
+    out_sam: str | Path | None = "",
     n_threads: int = 0,
 ) -> Any:
     """Map and quantify single-cell FASTQs with VERNIER, returning a canonical ambient-preserving AnnData."""
+    import inspect
+
     vernier, spec, version = load_backend("map", caller="pb.map")
     t0 = time.perf_counter()
 
+    out_sam_str = str(out_sam).strip() if out_sam is not None else ""
     if index_path is not None:
         v = vernier.Vernier.load_index(index_path, n_threads=n_threads)
         ref_desc = Path(index_path).name
@@ -42,15 +51,45 @@ def map(
     else:
         raise ValueError("Provide either `index_path` or both `fasta_path` and `gtf_path`.")
 
+    if out_sam_str:
+        if not _is_paired_fastq_spec(fastq_paths):
+            long_fn = getattr(getattr(v, "index", None), "map_and_quantify_long_native", None)
+            long_params = inspect.signature(long_fn).parameters if long_fn is not None else {}
+            if "out_sam" not in long_params:
+                raise ValueError(
+                    "`out_sam` is only supported for paired-end FASTQ inputs in the installed VERNIER "
+                    "backend; single-end/long-read mode does not emit SAM files."
+                )
+        out_sam_path = Path(out_sam_str)
+        out_sam_path.parent.mkdir(parents=True, exist_ok=True)
+        out_sam_str = str(out_sam_path)
+
     adata = v.map_and_quantify(
         fastq_paths=fastq_paths,
         chemistry=chemistry,
         protocol_strand=protocol_strand,
         whitelist=whitelist,
         max_reads=max_reads,
-        out_sam=out_sam,
+        out_sam=out_sam_str,
     )
+    if out_sam_str and not Path(out_sam_str).is_file():
+        raise RuntimeError(
+            f"VERNIER completed without writing the requested SAM file at {out_sam_str!r}. "
+            "Check that inputs are paired-end FASTQs and the target path is writable."
+        )
+
     schema.ensure_counts_layer(adata)
+
+    outputs = [
+        f"layers/{schema.COUNTS_LAYER}",
+        "layers/spliced",
+        "layers/unspliced",
+        "layers/ambiguous",
+        "uns/vernier_chemistry",
+        "uns/vernier_mapping_stats",
+    ]
+    if out_sam_str:
+        outputs.append(f"file/{Path(out_sam_str).name}")
 
     schema.record_step(
         adata,
@@ -58,14 +97,7 @@ def map(
         package=spec.dist_name,
         version=version,
         inputs={"reference": ref_desc, "protocol_strand": protocol_strand, "n_threads": n_threads},
-        outputs=[
-            f"layers/{schema.COUNTS_LAYER}",
-            "layers/spliced",
-            "layers/unspliced",
-            "layers/ambiguous",
-            "uns/vernier_chemistry",
-            "uns/vernier_mapping_stats",
-        ],
+        outputs=outputs,
         elapsed_s=time.perf_counter() - t0,
         slots_written={"counts": f"layers/{schema.COUNTS_LAYER}"},
         extra_meta={"n_obs": int(adata.n_obs), "n_vars": int(adata.n_vars)},

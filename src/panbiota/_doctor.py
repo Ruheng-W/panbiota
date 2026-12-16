@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
+import os
 import platform
+import shutil
 import sys
 from typing import Any, Dict, List
 
@@ -55,6 +57,19 @@ def _probe_tool_accel(spec: ToolSpec, cuda_status: str) -> str:
         tags.append("CUDA")
     elif gpu_capable and cuda_status == "MPS":
         tags.append("MPS")
+    jit_compilers = {
+        "assemble_genome": ("g++", "clang++"),
+        "map": ("g++",),
+        "align": ("g++", "clang++", "c++"),
+    }
+    if spec.key in jit_compilers and not has_native:
+        cxx = os.environ.get("CXX")
+        has_compiler = bool(
+            (cxx and shutil.which(cxx))
+            or any(shutil.which(c) for c in jit_compilers[spec.key])
+        )
+        if not has_compiler:
+            return "needs C++ compiler"
     if not tags:
         tags.append("CPU")
     return "+".join(tags)

@@ -375,3 +375,237 @@ def test_rna_to_tree_groups_homologs_by_query_transcript(tmp_path: Path):
     assert captured["names"] == ["famA_0", "famA_1", "famA_2", "famA_3"]
     assert res["selected_sequences"] == 4
     assert res["tree"] is not None
+
+
+def test_run_atac_null_0col_abstains_gracefully():
+    adata = ad.AnnData(
+        X=sp.csr_matrix(np.ones((10, 8), dtype=np.float32)),
+        var=pd.DataFrame(index=[f"chr1:{i * 500}-{(i + 1) * 500}" for i in range(8)]),
+    )
+
+    class FakeNullIntaglio:
+        def __init__(self, device="auto", seed=0):
+            pass
+
+        def fit_tile_matrix(self, X, **kwargs):
+            n = X.shape[0]
+            return SimpleNamespace(
+                embedding=np.zeros((n, 0), dtype=np.float32),
+                doublet_posterior=np.zeros(n, dtype=np.float32),
+                doublet_collision_z=np.zeros(n, dtype=np.float32),
+                rank=0,
+                n_input_leaves=X.shape[1],
+                n_selected_features=0,
+                null_spectral_edge=1.0,
+            )
+
+    fake_mod = SimpleNamespace(Intaglio=FakeNullIntaglio)
+    with mock.patch("panbiota.sc.load_backend", return_value=(fake_mod, pb.TOOLS_BY_KEY["atac"], "0.1.0")):
+        with pytest.warns(UserWarning, match="0-dimensional"):
+            out = pb.run_atac(adata, device="cpu", seed=0, copy=True)
+
+    assert out.obsm["X_intaglio"].shape == (10, 0)
+    assert out.obsm["X_panbiota"].shape == (10, 0)
+    assert "X_meridian" not in out.obsm
+    assert "panbiota_cluster" not in out.obs.columns
+    assert out.uns["panbiota"]["null_abstention"] is True
+
+    # Direct pb.embed / pb.cluster on 0-feature latent raise crisp ValueError
+    with mock.patch("panbiota.sc.load_backend", return_value=(SimpleNamespace(), pb.TOOLS_BY_KEY["embed"], "0.6.0")):
+        with pytest.raises(ValueError, match="0 features"):
+            pb.embed(out)
+    with mock.patch("panbiota.sc.load_backend", return_value=(SimpleNamespace(), pb.TOOLS_BY_KEY["cluster"], "0.4.1")):
+        with pytest.raises(ValueError, match="0 features"):
+            pb.cluster(out)
+
+
+def test_map_out_sam_validation_and_verification(tmp_path: Path):
+    class FakeIndex:
+        def map_and_quantify_long_native(self, fq_list, anchor_seq="", cb_len=0, umi_len=0):
+            return None, {}
+
+    class FakeVernier:
+        def __init__(self, write_sam: bool = True):
+            self.index = FakeIndex()
+            self._write_sam = write_sam
+
+        @classmethod
+        def load_index(cls, index_path, n_threads=0):
+            return cls(write_sam=getattr(cls, "_next_write_sam", True))
+
+        def map_and_quantify(self, fastq_paths, out_sam="", **kwargs):
+            if out_sam and self._write_sam:
+                Path(out_sam).write_text("@HD\tVN:1.6\n", encoding="utf-8")
+            return ad.AnnData(X=sp.csr_matrix(np.ones((4, 3), dtype=np.float32)))
+
+    fake_mod = SimpleNamespace(Vernier=FakeVernier)
+    with mock.patch("panbiota.genomics.load_backend", return_value=(fake_mod, pb.TOOLS_BY_KEY["map"], "0.2.1")):
+        # Single-end / long-read with out_sam raises ValueError instead of silently ignoring
+        with pytest.raises(ValueError, match="paired-end"):
+            pb.map("long_reads.fastq.gz", index_path="idx.vidx", out_sam=tmp_path / "out.sam")
+
+        # Paired-end creates parent dir and succeeds when SAM is written
+        sam_path = tmp_path / "nested" / "aligned.sam"
+        FakeVernier._next_write_sam = True
+        out = pb.map(["r1.fq.gz", "r2.fq.gz"], index_path="idx.vidx", out_sam=sam_path)
+        assert sam_path.is_file()
+        assert "file/aligned.sam" in schema.get_history(out)[0]["outputs"]
+
+        # Paired-end raises RuntimeError if backend silently fails to create SAM file
+        FakeVernier._next_write_sam = False
+        with pytest.raises(RuntimeError, match="without writing the requested SAM"):
+            pb.map(["r1.fq.gz", "r2.fq.gz"], index_path="idx.vidx", out_sam=tmp_path / "missing.sam")
+
+
+def test_run_genomics_raises_typeerror_on_missing_or_typo_kwargs():
+    with pytest.raises(TypeError) as exc_info:
+        pb.run_genomics("genome_to_tree", genome_fasta="dummy.fa", target_fasta="db.faa")
+    msg = str(exc_info.value)
+    assert "protein_db" in msg
+    assert "out_dir" in msg
+    assert "target_fasta" in msg
+
+
+def test_grn_dataframe_prior_aligns_by_name_and_rejects_mismatches():
+    adata = _make_toy_adata(n_obs=12, n_vars=4)
+    # var_names are G0, G1, G2, G3; pass TFs in non-alphabetical order [G2, G0]
+    tfs = ["G2", "G0"]
+    # Build DataFrame prior in reversed/alphabetical order (like intaglio.to_nomos_prior)
+    prior_canonical = pd.DataFrame(
+        [[0.1, 0.2, 0.3, 0.4], [0.5, 0.6, 0.7, 0.8]],
+        index=["G2", "G0"],
+        columns=["G0", "G1", "G2", "G3"],
+    )
+    prior_permuted = prior_canonical.loc[["G0", "G2"], ["G3", "G1", "G0", "G2"]]
+
+    captured = []
+
+    class FakeRes:
+        tf_names = tfs
+        gene_names = list(adata.var_names)
+        selected = np.zeros((2, 4), dtype=bool)
+
+        def to_anndata(self, target, key="nomos"):
+            target.uns[key] = {"selected": self.selected}
+
+    def fake_fit(target, **kwargs):
+        captured.append(np.asarray(kwargs["prior"], dtype=np.float64))
+        return FakeRes()
+
+    fake_mod = SimpleNamespace(fit=fake_fit)
+    with mock.patch("panbiota.sc.load_backend", return_value=(fake_mod, pb.TOOLS_BY_KEY["grn"], "1.4.0")):
+        pb.grn(adata.copy(), tf_names=tfs, prior=prior_canonical)
+        out_perm = pb.grn(adata.copy(), tf_names=tfs, prior=prior_permuted)
+
+        assert np.allclose(captured[0], prior_canonical.to_numpy())
+        assert np.allclose(captured[1], prior_canonical.to_numpy())
+        assert schema.get_history(out_perm)[-1]["inputs"]["prior_aligned_by_name"] is True
+
+        # Missing gene raises clear ValueError
+        with pytest.raises(ValueError, match="missing 1 gene"):
+            pb.grn(adata.copy(), tf_names=tfs, prior=prior_canonical.iloc[:, :3])
+
+        # Extra TF raises clear ValueError
+        extra_tf = pd.concat([prior_canonical, pd.DataFrame([[0, 0, 0, 0]], index=["EXTRA_TF"], columns=prior_canonical.columns)])
+        with pytest.raises(ValueError, match="extra TF"):
+            pb.grn(adata.copy(), tf_names=tfs, prior=extra_tf)
+
+        # Duplicate index raises clear ValueError
+        dup_tf = pd.concat([prior_canonical.iloc[[0]], prior_canonical.iloc[[0]]])
+        with pytest.raises(ValueError, match="duplicate TF"):
+            pb.grn(adata.copy(), tf_names=tfs, prior=dup_tf)
+
+        # Transposed DataFrame gives helpful transpose hint
+        with pytest.raises(ValueError, match="transposed"):
+            pb.grn(adata.copy(), tf_names=tfs, prior=prior_canonical.T)
+
+
+def test_grn_rheon_direction_uncertainty_propagation():
+    adata = _make_toy_adata(n_obs=12, n_vars=4)
+    adata.obs["panbiota_pseudotime"] = np.linspace(0.0, 1.0, adata.n_obs, dtype=np.float32)
+
+    seen_pt = []
+
+    class FakeRes:
+        tf_names = ["G0"]
+        gene_names = list(adata.var_names)
+        selected = np.zeros((1, 4), dtype=bool)
+
+        def to_anndata(self, target, key="nomos"):
+            target.uns[key] = {"selected": self.selected}
+
+    def fake_fit(target, **kwargs):
+        seen_pt.append(kwargs["pseudotime"])
+        return FakeRes()
+
+    fake_mod = SimpleNamespace(fit=fake_fit)
+    with mock.patch("panbiota.sc.load_backend", return_value=(fake_mod, pb.TOOLS_BY_KEY["grn"], "1.4.0")):
+        # 1. H5AD-sanitized dict components with orientation_identifiable=False -> auto-pseudotime skipped with warning
+        ad_unorient = adata.copy()
+        ad_unorient.uns["rheon"] = {
+            "summary": {
+                "abstained": False,
+                "components": {"item_0": {"cid": 0, "regime": "acyclic", "is_static": False, "orientation_identifiable": False}},
+            }
+        }
+        with pytest.warns(UserWarning, match="rheon_orientation_unidentifiable"):
+            pb.grn(ad_unorient, tf_names=["G0"])
+        assert seen_pt[-1] is None
+        assert schema.get_history(ad_unorient)[-1]["inputs"]["pseudotime_skipped_reason"] == "rheon_orientation_unidentifiable"
+
+        # 2. Abstained Rheon -> auto-pseudotime skipped with warning
+        ad_abs = adata.copy()
+        ad_abs.uns["rheon"] = {"summary": {"abstained": True, "components": []}}
+        with pytest.warns(UserWarning, match="rheon_abstained"):
+            pb.grn(ad_abs, tf_names=["G0"])
+        assert seen_pt[-1] is None
+
+        # 3. Explicit opt-in still warns but honors caller's explicit pseudotime
+        with pytest.warns(UserWarning, match="rheon_orientation_unidentifiable"):
+            pb.grn(ad_unorient.copy(), tf_names=["G0"], pseudotime="panbiota_pseudotime")
+        assert seen_pt[-1] == "panbiota_pseudotime"
+
+        # 4. Valid identifiable Rheon trajectory -> auto-consumes cleanly with no warning
+        ad_ok = adata.copy()
+        ad_ok.uns["rheon"] = {
+            "summary": {
+                "abstained": False,
+                "components": [{"cid": 0, "regime": "acyclic", "is_static": False, "orientation_identifiable": True}],
+            }
+        }
+        pb.grn(ad_ok, tf_names=["G0"])
+        assert seen_pt[-1] == "panbiota_pseudotime"
+
+
+def test_grn_numpy_integer_tf_indices_with_dataframe_and_array_priors():
+    adata = _make_toy_adata(n_obs=12, n_vars=4)
+    tf_arr = np.array([2, 0], dtype=np.int64)  # resolves to ["G2", "G0"]
+    prior_canonical = pd.DataFrame(
+        [[0.1, 0.2, 0.3, 0.4], [0.5, 0.6, 0.7, 0.8]],
+        index=["G2", "G0"],
+        columns=["G0", "G1", "G2", "G3"],
+    )
+    prior_permuted = prior_canonical.loc[["G0", "G2"], ["G3", "G1", "G0", "G2"]]
+    captured = []
+
+    class FakeRes:
+        tf_names = ["G2", "G0"]
+        gene_names = list(adata.var_names)
+        selected = np.zeros((2, 4), dtype=bool)
+
+        def to_anndata(self, target, key="nomos"):
+            target.uns[key] = {"selected": self.selected}
+
+    def fake_fit(target, **kwargs):
+        captured.append(np.asarray(kwargs["prior"], dtype=np.float64))
+        return FakeRes()
+
+    fake_mod = SimpleNamespace(fit=fake_fit)
+    with mock.patch("panbiota.sc.load_backend", return_value=(fake_mod, pb.TOOLS_BY_KEY["grn"], "1.4.0")):
+        # DataFrame prior with np.ndarray integer tf_names
+        pb.grn(adata.copy(), tf_names=tf_arr, prior=prior_permuted)
+        assert np.allclose(captured[-1], prior_canonical.to_numpy())
+        # Raw numpy array prior with np.ndarray integer tf_names passes straight through
+        raw = prior_canonical.to_numpy()
+        pb.grn(adata.copy(), tf_names=tf_arr, prior=raw)
+        assert np.allclose(captured[-1], raw)

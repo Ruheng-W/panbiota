@@ -4,6 +4,7 @@ from __future__ import annotations
 import importlib.util
 import re
 import time
+import warnings
 from pathlib import Path
 from typing import Any, Dict, Optional, Sequence, Tuple
 
@@ -203,6 +204,12 @@ def embed(
     rep: str | None = None
     if neighbors_key is None:
         rep = schema.resolve_latent(target, use_rep=use_rep, allow_X=True)
+        mat = target.X if rep == "X" else target.obsm[rep]
+        if mat.shape[1] == 0:
+            raise ValueError(
+                f"Representation {rep!r} has 0 features (no latent dimensions above noise); "
+                "cannot run pb.embed()."
+            )
 
     embed_kwargs: Dict[str, Any] = dict(meridian_kwargs)
     if model is None:
@@ -259,6 +266,12 @@ def cluster(
 
     target = adata.copy() if copy else adata
     rep = schema.resolve_latent(target, use_rep=use_rep, allow_X=True)
+    mat = target.X if rep == "X" else target.obsm[rep]
+    if mat.shape[1] == 0:
+        raise ValueError(
+            f"Representation {rep!r} has 0 features (no latent dimensions above noise); "
+            "cannot run pb.cluster()."
+        )
 
     fissure_mod.tl.fissure(
         target,
@@ -583,6 +596,125 @@ def de_bulk(
     )
 
 
+def _resolve_grn_tf_names(
+    gene_names: Sequence[str],
+    tf_names: Optional[Sequence[str | int]],
+) -> list[str]:
+    """Resolve `tf_names` to ordered gene name strings matching `nomos.Nomos.fit`."""
+    import numpy as np
+
+    genes = [str(g) for g in gene_names]
+    if tf_names is None:
+        return genes
+    gene_set = set(genes)
+    resolved: list[str] = []
+    for t in tf_names:
+        if isinstance(t, (int, np.integer)) and not isinstance(t, (bool, np.bool_)):
+            ti = int(t)
+            if 0 <= ti < len(genes):
+                resolved.append(genes[ti])
+        else:
+            ts = str(t)
+            if ts in gene_set:
+                resolved.append(ts)
+    if not resolved:
+        raise ValueError("None of the supplied `tf_names` matched `adata.var_names`.")
+    return resolved
+
+
+def _align_grn_prior(
+    prior: Any,
+    resolved_tfs: Sequence[str],
+    gene_names: Sequence[str],
+) -> Tuple[Any, bool]:
+    """Align a `pd.DataFrame` TF x Gene prior strictly by name; leave raw arrays untouched."""
+    import numpy as np
+    import pandas as pd
+
+    if prior is None or not isinstance(prior, pd.DataFrame):
+        return prior, False
+
+    row_labels = [str(x) for x in prior.index]
+    col_labels = [str(x) for x in prior.columns]
+    if len(set(row_labels)) != len(row_labels):
+        raise ValueError("`prior` DataFrame contains duplicate TF row labels in `prior.index`.")
+    if len(set(col_labels)) != len(col_labels):
+        raise ValueError("`prior` DataFrame contains duplicate gene column labels in `prior.columns`.")
+
+    tf_list = [str(t) for t in resolved_tfs]
+    gene_list = [str(g) for g in gene_names]
+    row_set, col_set = set(row_labels), set(col_labels)
+    tf_set, gene_set = set(tf_list), set(gene_list)
+
+    if row_set != tf_set or col_set != gene_set:
+        hint = ""
+        if row_set == gene_set and col_set == tf_set:
+            hint = " Hint: `prior` appears transposed (expected TF rows x gene columns); pass `prior.T`."
+        problems = []
+        missing_tfs = sorted(tf_set - row_set)
+        extra_tfs = sorted(row_set - tf_set)
+        missing_genes = sorted(gene_set - col_set)
+        extra_genes = sorted(col_set - gene_set)
+        if missing_tfs:
+            problems.append(f"missing {len(missing_tfs)} TF(s) (e.g. {missing_tfs[:5]})")
+        if extra_tfs:
+            problems.append(f"{len(extra_tfs)} extra TF(s) not in tf_names (e.g. {extra_tfs[:5]})")
+        if missing_genes:
+            problems.append(f"missing {len(missing_genes)} gene(s) (e.g. {missing_genes[:5]})")
+        if extra_genes:
+            problems.append(f"{len(extra_genes)} extra gene(s) not in adata.var_names (e.g. {extra_genes[:5]})")
+        raise ValueError(
+            "`prior` DataFrame names do not match resolved `(tf_names, adata.var_names)`: "
+            + "; ".join(problems)
+            + "."
+            + hint
+        )
+
+    aligned = prior.copy()
+    aligned.index = pd.Index(row_labels)
+    aligned.columns = pd.Index(col_labels)
+    return aligned.loc[tf_list, gene_list].to_numpy(dtype=np.float64), True
+
+
+def _check_rheon_pseudotime_uncertainty(adata: Any, pt_key: str) -> str | None:
+    """Return a reason code if canonical Rheon pseudotime is abstained or direction-unidentifiable."""
+    import numpy as np
+
+    rheon_uns = adata.uns.get("rheon")
+    if isinstance(rheon_uns, dict):
+        summary = rheon_uns.get("summary")
+        if isinstance(summary, dict):
+            if bool(summary.get("abstained", False)):
+                return "rheon_abstained"
+            comps = summary.get("components")
+            comp_list = (
+                list(comps.values())
+                if isinstance(comps, dict)
+                else (list(comps) if isinstance(comps, (list, tuple)) else [])
+            )
+            if comp_list:
+                has_oriented_dynamic = False
+                for comp in comp_list:
+                    if not isinstance(comp, dict):
+                        continue
+                    if bool(comp.get("is_static", False)):
+                        continue
+                    orient_val = comp.get("orientation_identifiable")
+                    if orient_val is not None and not bool(orient_val):
+                        return "rheon_orientation_unidentifiable"
+                    if comp.get("regime") != "pure_cycle":
+                        has_oriented_dynamic = True
+                if not has_oriented_dynamic:
+                    return "rheon_no_oriented_trajectory"
+
+    if pt_key in adata.obs.columns:
+        vals = np.asarray(adata.obs[pt_key], dtype=np.float64)
+        finite = vals[np.isfinite(vals)]
+        if finite.size == 0 or float(np.std(finite)) == 0.0:
+            return "pseudotime_constant_or_nan"
+    return None
+
+
 def grn(
     adata: Any,
     *,
@@ -604,21 +736,61 @@ def grn(
 
     Defaults to raw counts (``adata.layers["counts"]`` if present, else ``adata.X``) so Nomos runs
     on its calibrated count regime rather than denoised fractional values; pass ``layer=...`` to
-    override explicitly. Automatically consumes canonical pseudotime when available.
+    override explicitly.
+
+    When ``prior`` is a ``pandas.DataFrame`` (such as from ``intaglio.to_nomos_prior``), rows and
+    columns are validated and aligned strictly by TF/gene name rather than positional order.
+
+    When auto-consuming canonical Rheon pseudotime (``panbiota_pseudotime``), Rheon abstention or
+    unidentifiable trajectory direction is respected: auto-pseudotime is skipped with a warning
+    instead of orienting causal edges on an arbitrary direction.
     """
     nomos, spec, version = load_backend("grn", caller="pb.grn")
     t0 = time.perf_counter()
 
     target = adata.copy() if copy else adata
     expr_layer = schema.resolve_counts_layer(target, layer=layer)
+
+    import pandas as pd
+
+    if isinstance(prior, pd.DataFrame):
+        gene_names = [str(g) for g in target.var_names]
+        resolved_tfs = _resolve_grn_tf_names(gene_names, tf_names)
+        prior_arg, prior_aligned = _align_grn_prior(prior, resolved_tfs, gene_names)
+    else:
+        prior_arg, prior_aligned = prior, False
+
     pt_arg = schema.resolve_pseudotime(target, pseudotime=pseudotime) if use_pseudotime else None
+    pt_uncertainty: str | None = None
+    pt_skipped_reason: str | None = None
+    if isinstance(pt_arg, str) and pt_arg in schema.PSEUDOTIME_FALLBACK_ORDER:
+        reason = _check_rheon_pseudotime_uncertainty(target, pt_arg)
+        if reason is not None:
+            if pseudotime is None:
+                warnings.warn(
+                    f"Skipping automatic canonical pseudotime {pt_arg!r} in pb.grn() because Rheon "
+                    f"reported `{reason}`; running Nomos without an unoriented time arrow. "
+                    f"Pass `pseudotime={pt_arg!r}` explicitly to override.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+                pt_arg = None
+                pt_skipped_reason = reason
+            else:
+                warnings.warn(
+                    f"Explicit pseudotime {pt_arg!r} passed to pb.grn() was flagged by Rheon as "
+                    f"`{reason}`; causal edge directions may not be identifiable.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+                pt_uncertainty = reason
 
     res = nomos.fit(
         target,
         tf_names=tf_names,
         layer=expr_layer,
         pseudotime=pt_arg,
-        prior=prior,
+        prior=prior_arg,
         split_key=split_key,
         compute_fdr=compute_fdr,
         fdr_alpha=fdr_alpha,
@@ -628,17 +800,24 @@ def grn(
     res.to_anndata(target, key=key_added)
 
     n_edges = int(res.selected.sum()) if res.selected is not None else 0
+    step_inputs: Dict[str, Any] = {
+        "layer": expr_layer,
+        "pseudotime": pt_arg if isinstance(pt_arg, str) else ("array" if pt_arg is not None else None),
+        "n_tfs": len(res.tf_names),
+        "device": device,
+        "prior_aligned_by_name": prior_aligned,
+    }
+    if pt_skipped_reason is not None:
+        step_inputs["pseudotime_skipped_reason"] = pt_skipped_reason
+    if pt_uncertainty is not None:
+        step_inputs["pseudotime_uncertainty"] = pt_uncertainty
+
     schema.record_step(
         target,
         step="grn",
         package=spec.dist_name,
         version=version,
-        inputs={
-            "layer": expr_layer,
-            "pseudotime": pt_arg if isinstance(pt_arg, str) else ("array" if pt_arg is not None else None),
-            "n_tfs": len(res.tf_names),
-            "device": device,
-        },
+        inputs=step_inputs,
         outputs=[f"uns/{key_added}"],
         elapsed_s=time.perf_counter() - t0,
         slots_written={"grn": f"uns/{key_added}"},

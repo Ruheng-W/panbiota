@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "panbiota"
-version = "0.1.0"
+version = "0.1.1"
 description = "PANBIOTA: Unified zero-tuning computational biology ecosystem and canonical AnnData/sequence workflow layer across 16 methods."
 readme = "README.md"
 license = "MIT"
@@ -50,6 +50,19 @@ core-live = [
     "nomos-grn>=1.4.0",
     "solstice-spatial>=0.5.0",
     "parallax-align>=0.7.0",
+]
+scrna = [
+    "meniscus-sc>=0.5.0",
+    "meridian-embed>=0.6.0",
+    "fissure-cluster>=0.4.1",
+    "rheon-sc>=0.4.0",
+    "fulcrum-sc>=0.5.0",
+    "nomos-grn>=1.4.0",
+    "isocline>=0.1.0",
+]
+spatial = [
+    "solstice-spatial>=0.5.0",
+    "meridian-embed>=0.6.0",
 ]
 sc = [
     "meniscus-sc>=0.5.0",

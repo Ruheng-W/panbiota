@@ -43,6 +43,7 @@ def _cmd_info(args: argparse.Namespace) -> int:
 def _cmd_run_scrna(args: argparse.Namespace) -> int:
     import anndata as ad
     from .pipelines import run_scrna
+    from .schema import write_h5ad
 
     adata = ad.read_h5ad(args.input)
     tfs = [t.strip() for t in args.tfs.split(",") if t.strip()] if args.tfs else None
@@ -61,7 +62,7 @@ def _cmd_run_scrna(args: argparse.Namespace) -> int:
         seed=args.seed,
         copy=False,
     )
-    adata.write_h5ad(args.output)
+    write_h5ad(adata, args.output)
     print(f"Wrote processed scRNA-seq AnnData to {args.output}")
     return 0
 
@@ -69,6 +70,7 @@ def _cmd_run_scrna(args: argparse.Namespace) -> int:
 def _cmd_run_spatial(args: argparse.Namespace) -> int:
     import anndata as ad
     from .pipelines import run_spatial
+    from .schema import write_h5ad
 
     adata = ad.read_h5ad(args.input)
     run_spatial(
@@ -81,7 +83,7 @@ def _cmd_run_spatial(args: argparse.Namespace) -> int:
         seed=args.seed,
         copy=False,
     )
-    adata.write_h5ad(args.output)
+    write_h5ad(adata, args.output)
     print(f"Wrote processed spatial AnnData to {args.output}")
     return 0
 

@@ -250,3 +250,28 @@ def sanitize_uns_for_h5ad(obj: Any) -> Any:
             return {f"item_{i}": sanitize_uns_for_h5ad(v) for i, v in enumerate(obj)}
         return list(obj)
     return obj
+
+
+def write_h5ad(adata: Any, path: Any, **kwargs: Any) -> None:
+    """Write an AnnData object to `.h5ad` safely across pandas 2.x/3.x and anndata 0.10-0.14+.
+
+    On anndata 0.13.x (notably with pandas 2.3+ nullable `StringDtype` columns or arrays),
+    `adata.write_h5ad()` raises unless `anndata.settings.allow_write_nullable_strings` is
+    enabled. This helper scopes that setting temporarily (restoring its prior value) and
+    sanitizes any nested list-of-dict metadata in `adata.uns["rheon"]` if present.
+    """
+    import anndata as ad
+
+    if "rheon" in adata.uns:
+        adata.uns["rheon"] = sanitize_uns_for_h5ad(adata.uns["rheon"])
+
+    settings = getattr(ad, "settings", None)
+    has_flag = settings is not None and hasattr(settings, "allow_write_nullable_strings")
+    prev = getattr(settings, "allow_write_nullable_strings", None) if has_flag else None
+    try:
+        if has_flag and not prev:
+            settings.allow_write_nullable_strings = True
+        adata.write_h5ad(path, **kwargs)
+    finally:
+        if has_flag:
+            settings.allow_write_nullable_strings = prev

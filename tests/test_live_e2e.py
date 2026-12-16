@@ -297,12 +297,16 @@ def test_live_vernier_to_meniscus_handoff(tmp_path: Path):
     r1_path.write_text("".join(r1_lines), encoding="utf-8")
     r2_path.write_text("".join(r2_lines), encoding="utf-8")
 
+    sam_out = tmp_path / "sam_out" / "vernier.sam"
     adata = pb.map(
         [r1_path, r2_path],
         fasta_path=fa_path,
         gtf_path=gtf_path,
+        out_sam=sam_out,
         n_threads=2,
     )
+    assert sam_out.is_file() and sam_out.stat().st_size > 0
+    assert "@HD" in sam_out.read_text(encoding="utf-8")
     assert adata.n_obs >= 10
     assert "counts" in adata.layers
     assert "spliced" in adata.layers
@@ -311,3 +315,56 @@ def test_live_vernier_to_meniscus_handoff(tmp_path: Path):
     assert "X_panbiota" in adata.obsm
     assert "panbiota_clean" in adata.layers
     assert [h["step"] for h in schema.get_history(adata)] == ["map", "pp"]
+
+
+@pytest.mark.skipif(
+    not _has("intaglio", "meridian", "fissure"),
+    reason="INTAGLIO/MERIDIAN/FISSURE backends not installed",
+)
+def test_live_atac_null_poisson_abstains_gracefully():
+    """Null flat Poisson ATAC data yields 0-rank INTAGLIO embedding and pb.run_atac abstains cleanly."""
+    rng = np.random.default_rng(7)
+    X = sp.csr_matrix(rng.poisson(0.4, size=(200, 600)).astype(np.float32))
+    var = pd.DataFrame(
+        {
+            "chrom": ["chr1"] * 300 + ["chr2"] * 300,
+            "start": list(range(0, 150000, 500)) * 2,
+            "width": [500] * 600,
+            "gc": rng.uniform(0.35, 0.65, size=600).astype(np.float32),
+        },
+        index=[f"t{i}" for i in range(600)],
+    )
+    adata = ad.AnnData(X=X, var=var)
+    with pytest.warns(UserWarning, match="0-dimensional"):
+        out = pb.run_atac(adata, device="cpu", seed=0, copy=True)
+    assert out.obsm["X_intaglio"].shape == (200, 0)
+    assert out.obsm["X_panbiota"].shape == (200, 0)
+    assert "X_meridian" not in out.obsm
+    assert out.uns["panbiota"]["null_abstention"] is True
+
+
+@pytest.mark.skipif(
+    not _has("nomos"),
+    reason="Nomos backend not installed",
+)
+def test_live_grn_dataframe_prior_permutation_invariance():
+    """Metamorphic test: permuting DataFrame prior rows/cols must produce identical Nomos GRN weights."""
+    adata = _make_structured_scrna(n_cells=180, n_genes=40, seed=17)
+    tfs = ["GENE_000", "GENE_015", "GENE_030", "GENE_005"]
+    genes = list(adata.var_names)
+
+    rng = np.random.default_rng(77)
+    raw_prior = rng.uniform(0.0, 1.0, size=(len(tfs), len(genes))).astype(np.float64)
+    prior_canonical = pd.DataFrame(raw_prior, index=tfs, columns=genes)
+
+    # Alphabetically sorted / shuffled prior (matching intaglio.to_nomos_prior ordering)
+    tfs_shuf = sorted(tfs, reverse=True)
+    genes_shuf = list(reversed(genes))
+    prior_shuffled = prior_canonical.loc[tfs_shuf, genes_shuf]
+
+    _, res_a = pb.grn(adata.copy(), tf_names=tfs, prior=prior_canonical, compute_fdr=False, device="cpu", seed=0, return_result=True)
+    _, res_b = pb.grn(adata.copy(), tf_names=tfs, prior=prior_shuffled, compute_fdr=False, device="cpu", seed=0, return_result=True)
+
+    assert res_a.tf_names == res_b.tf_names
+    assert res_a.gene_names == res_b.gene_names
+    assert np.allclose(res_a.weights, res_b.weights, atol=1e-6)

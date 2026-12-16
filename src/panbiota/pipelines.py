@@ -1,11 +1,13 @@
 """One-line canonical end-to-end pipelines across single-cell, spatial, ATAC, and genomics."""
 from __future__ import annotations
 
+import warnings
 from pathlib import Path
 from typing import Any, Dict, Optional, Sequence, Tuple
 
 from . import genomics as _genomics
 from . import sc as _sc
+from . import schema
 
 
 def _read_fasta_dict(path: str | Path) -> Dict[str, str]:
@@ -169,7 +171,12 @@ def run_atac(
     copy: bool = False,
     **atac_kwargs: Any,
 ) -> Any:
-    """Run the peak-free scATAC pipeline: INTAGLIO -> MERIDIAN -> FISSURE."""
+    """Run the peak-free scATAC pipeline: INTAGLIO -> MERIDIAN -> FISSURE.
+
+    If INTAGLIO's spectral null test returns a 0-dimensional embedding (no signal above noise),
+    downstream `embed` and `cluster` are skipped gracefully with a UserWarning rather than
+    crashing or fabricating clusters.
+    """
     target = _sc.atac(
         adata,
         frag_path=frag_path,
@@ -181,11 +188,71 @@ def run_atac(
         copy=copy,
         **atac_kwargs,
     )
+    n_latent = int(target.obsm[schema.LATENT_KEY].shape[1])
+    if n_latent == 0:
+        if run_embed or run_cluster:
+            warnings.warn(
+                "INTAGLIO returned a 0-dimensional embedding (no signal above spectral null); "
+                "skipping downstream embed and cluster.",
+                UserWarning,
+                stacklevel=2,
+            )
+            root = target.uns.get(schema.PROVENANCE_KEY)
+            if isinstance(root, dict):
+                root["null_abstention"] = True
+        return target
+
     if run_embed:
         _sc.embed(target, device=device, seed=seed, copy=False)
     if run_cluster:
         _sc.cluster(target, device=device, copy=False)
     return target
+
+
+_GENOMICS_WORKFLOW_REQUIRED: Dict[str, Tuple[str, ...]] = {
+    "genome_to_tree": ("genome_fasta", "protein_db", "out_dir"),
+    "fastq_to_scrna": ("fastq_paths",),
+    "rna_to_tree": ("inputs", "protein_db", "out_dir"),
+    "reads_to_annotated_genome": ("reads", "out_dir"),
+}
+
+_GENOMICS_WORKFLOW_OPTIONAL: Dict[str, Tuple[str, ...]] = {
+    "genome_to_tree": ("device", "evalue", "max_seqs_for_tree", "threads", "fdr", "run_null_calibration"),
+    "fastq_to_scrna": (
+        "index_path", "fasta_path", "gtf_path", "save_index_path", "chemistry",
+        "protocol_strand", "whitelist", "max_reads", "out_sam", "n_threads",
+        "batch_key", "condition", "donor", "sample_key", "formula", "contrast",
+        "tfs", "run_traj", "run_da", "run_de", "run_grn", "test_intrinsic",
+        "device", "seed", "copy",
+    ),
+    "rna_to_tree": (
+        "device", "evalue", "max_seqs_for_tree", "run_null_calibration",
+        "mode", "ref_fasta", "r2_paths", "use_umi", "umi_tag", "cb_tag",
+        "backend", "stranded", "threads",
+    ),
+    "reads_to_annotated_genome": ("reads2", "threads", "fdr"),
+}
+
+
+def _validate_genomics_kwargs(workflow: str, kwargs: Dict[str, Any]) -> None:
+    if workflow not in _GENOMICS_WORKFLOW_REQUIRED:
+        supported = ", ".join(repr(w) for w in _GENOMICS_WORKFLOW_REQUIRED)
+        raise ValueError(f"Unknown genomics workflow {workflow!r}; expected one of {supported}.")
+    req = _GENOMICS_WORKFLOW_REQUIRED[workflow]
+    opt = _GENOMICS_WORKFLOW_OPTIONAL[workflow]
+    allowed = set(req) | set(opt)
+    unknown = sorted(set(kwargs) - allowed)
+    missing = [k for k in req if k not in kwargs or kwargs[k] is None]
+    if unknown or missing:
+        parts = []
+        if missing:
+            parts.append(f"missing required argument(s): {', '.join(repr(k) for k in missing)}")
+        if unknown:
+            parts.append(f"unexpected argument(s): {', '.join(repr(k) for k in unknown)}")
+        raise TypeError(
+            f"run_genomics({workflow!r}) " + "; ".join(parts)
+            + f". Required: {list(req)}; optional: {list(opt)}."
+        )
 
 
 def run_genomics(
@@ -194,13 +261,17 @@ def run_genomics(
 ) -> Any:
     """Run a canonical multi-tool genomics or sequence-to-tree workflow.
 
-    Supported workflows:
-      - ``"genome_to_tree"``: ``SCANSION`` (gene prediction) -> ``PARALLAX`` (homology search)
-        -> ``CLADON`` (structure-aware MSA & phylogenetic tree of query + matched DB homologs).
-      - ``"fastq_to_scrna"``: ``VERNIER`` (mapping & quantification) -> ``run_scrna``.
-      - ``"rna_to_tree"``: ``WEFT`` (isoform assembly) -> ``PARALLAX`` (blastx) -> ``CLADON`` (MSA & tree).
-      - ``"reads_to_annotated_genome"``: ``Carina`` (genome assembly) -> ``SCANSION`` (gene annotation).
+    Supported workflows and required keyword arguments:
+      - ``"genome_to_tree"`` (``genome_fasta``, ``protein_db``, ``out_dir``):
+        ``SCANSION`` -> ``PARALLAX`` -> ``CLADON``.
+      - ``"fastq_to_scrna"`` (``fastq_paths`` + ``index_path`` or ``fasta_path`` & ``gtf_path``):
+        ``VERNIER`` -> ``run_scrna``.
+      - ``"rna_to_tree"`` (``inputs``, ``protein_db``, ``out_dir``):
+        ``WEFT`` -> ``PARALLAX`` -> ``CLADON``.
+      - ``"reads_to_annotated_genome"`` (``reads``, ``out_dir``):
+        ``Carina`` -> ``SCANSION``.
     """
+    _validate_genomics_kwargs(workflow, kwargs)
     if workflow == "fastq_to_scrna":
         fastq_paths = kwargs.pop("fastq_paths")
         map_keys = (
@@ -386,7 +457,3 @@ def run_genomics(
         )
         return {"assembly": asm, "annotation": ann, "contigs_fasta": contigs_fa}
 
-    raise ValueError(
-        f"Unknown genomics workflow {workflow!r}; expected one of "
-        "'genome_to_tree', 'fastq_to_scrna', 'rna_to_tree', 'reads_to_annotated_genome'."
-    )
