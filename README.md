@@ -15,7 +15,7 @@ Each package in the stack is independently installable on PyPI and requires **no
 
 1. **One Canonical `AnnData` Contract & Provenance Ledger (`pb.schema`):**
    - Standardizes `.layers["counts"]`, `.layers["panbiota_clean"]`, `.obsm["X_panbiota"]`, `.obsm["X_meridian"]`, `.obs["panbiota_cluster"]`, `.obs["panbiota_pseudotime"]`, `.obs["panbiota_doublet_prob"]`, `.obs["panbiota_spatial_domain"]`, and an HDF5/h5ad-safe append-only provenance ledger in `.uns["panbiota"]["history"]`.
-   - Every downstream single-cell wrapper automatically reads the canonical upstream representation (e.g., `pb.embed(adata)` and `pb.cluster(adata)` consume `X_panbiota`; `pb.de(adata)` pairs `X_panbiota` with raw `.layers["counts"]`; `pb.da(adata)` uses `X_panbiota` and adds raw `.layers["counts"]` when `test_intrinsic=True`).
+   - Every downstream single-cell wrapper automatically reads the canonical upstream contract (e.g., `pb.embed(adata)` and `pb.cluster(adata)` consume `X_panbiota`; `pb.de(adata)` defaults to Isocline's condition-orthogonal `within_donor_pca` on raw `.layers["counts"]`; `pb.da(adata)` uses `X_panbiota` and adds raw `.layers["counts"]` when `test_intrinsic=True`; `pb.run_scrna` forwards `donor` as `split_key` into `pb.grn`).
 2. **One-Line End-to-End Pipelines:**
    - `pb.run_scrna(adata, batch_key=..., condition=..., donor=...)` chains `Meniscus -> MERIDIAN -> FISSURE -> Rheon` (+ `Fulcrum` & `Isocline` when `condition`/`formula` and `donor` are given, + `Nomos` when `tfs` or `run_grn=True` is supplied) in one call.
    - `pb.run_spatial(adata)` chains `SOLSTICE -> MERIDIAN` (with zero `scanpy` requirement).
@@ -136,7 +136,7 @@ Measured end-to-end on real public datasets with zero subsampling and zero tunin
 | | `pb.traj` (`rheon-sc 0.4.0`) | 1.0 s | 0.8 s | Pseudotime, branches & fate entropy |
 | | `pb.da` (`fulcrum-sc 0.5.0`) | 6.0 s | 5.8 s | Differential abundance (`~75–84%` shifted) |
 | | **Core 5-step scRNA subtotal** | **97.2 s** | **17.1 s** | Full QC -> embed -> cluster -> traj -> DA |
-| | `pb.de` (`isocline 0.1.0`, all 15,706 genes) | 454.7 s | 475.5 s | Continuous manifold DE (`IFI6`, `IFIT1`, `ISG15`, `CXCL10`) |
+| | `pb.de` (`isocline 0.1.0`, `basis="X_panbiota"`, all 15,706 genes) | 454.7 s | 475.5 s | Continuous manifold DE (`IFI6`, `IFIT1`, `ISG15`, `CXCL10`) |
 | | `pb.grn` (`nomos-grn 1.4.0`, 1,010 genes × 16 TFs) | 14.3 s | 6.4 s | 107 causal TF-target edges (counts layer) |
 | **DLPFC 151673 Visium** | `pb.spatial` (`solstice-spatial 0.5.0`) | 89.2 s | 74.9 s | **7 domains** (ARI `0.507`), **3,652 SVGs** (`q < 0.05`) |
 | *(3,639 spots × 33,538 genes)* | `pb.embed` (`meridian-embed 0.6.0`) | 2.3 s | 1.5 s | 2D `X_meridian` on `X_solstice` |

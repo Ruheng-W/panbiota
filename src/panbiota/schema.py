@@ -47,10 +47,18 @@ PSEUDOTIME_FALLBACK_ORDER = (
 )
 
 
+_NONE_SENTINEL = "__panbiota_none__"
+
+
 def _h5_safe_value(val: Any) -> Any:
-    """Convert metadata values into strictly HDF5/h5ad-serializable primitives or dicts."""
+    """Convert metadata values into strictly HDF5/h5ad-serializable primitives or dicts.
+
+    Encodes `None` with a sentinel string because `anndata < 0.12` (including Python 3.10's
+    `anndata 0.11.4`) silently drops `None`-valued entries from `uns` mappings on write.
+    `get_history()` decodes the sentinel back to `None`.
+    """
     if val is None:
-        return "none"
+        return _NONE_SENTINEL
     if isinstance(val, (bool, int, float, str)):
         return val
     if isinstance(val, (list, tuple)):
@@ -58,6 +66,15 @@ def _h5_safe_value(val: Any) -> Any:
     if isinstance(val, Mapping):
         return {str(k): _h5_safe_value(v) for k, v in val.items()}
     return str(val)
+
+
+def _decode_h5_value(val: Any) -> Any:
+    """Recursively decode stored provenance metadata back to native Python values (`None` restored)."""
+    if isinstance(val, str) and val == _NONE_SENTINEL:
+        return None
+    if isinstance(val, Mapping):
+        return {str(k): _decode_h5_value(v) for k, v in val.items()}
+    return val
 
 
 def ensure_counts_layer(adata: Any, layer: str | None = None) -> str:
@@ -199,10 +216,9 @@ def get_history(adata: Any) -> List[Dict[str, Any]]:
     root = adata.uns.get(PROVENANCE_KEY, {})
     history = root.get("history", {}) if isinstance(root, dict) else {}
     if isinstance(history, dict):
-        items = [dict(v) for _, v in sorted(history.items(), key=lambda kv: kv[0])]
-        return items
+        return [_decode_h5_value(v) for _, v in sorted(history.items(), key=lambda kv: kv[0])]
     if isinstance(history, list):
-        return [dict(x) for x in history]
+        return [_decode_h5_value(x) for x in history]
     return []
 
 

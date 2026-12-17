@@ -6,7 +6,7 @@ from typing import Any
 
 from ._registry import CORE_TOOLS, TOOLS, TOOLS_BY_KEY, MissingBackendError, ToolSpec
 
-__version__ = "0.1.1"
+__version__ = "0.1.2"
 
 _LAZY_EXPORTS = {
     # Modules

@@ -1,6 +1,7 @@
 """One-line canonical end-to-end pipelines across single-cell, spatial, ATAC, and genomics."""
 from __future__ import annotations
 
+import re
 import warnings
 from pathlib import Path
 from typing import Any, Dict, Optional, Sequence, Tuple
@@ -49,6 +50,30 @@ def _parse_parallax_hit(hit: Any) -> Tuple[str | None, str | None]:
     return (str(q) if q is not None else None), (str(t) if t is not None else None)
 
 
+def _record_batch_design_note(target: Any, step_name: str, batch_key: str) -> Tuple[str, bool, bool]:
+    """Inspect the latest provenance entry for `step_name` and annotate whether `batch_key` is in its design.
+
+    Returns `(effective_design, batch_in_design, is_sample_key)`.
+    """
+    history = target.uns.get(schema.PROVENANCE_KEY, {}).get("history", {})
+    if not isinstance(history, dict) or not history:
+        return "", False, False
+    last_key = sorted(history.keys())[-1]
+    entry = history[last_key]
+    if not isinstance(entry, dict) or entry.get("step") != step_name:
+        return "", False, False
+    inputs = entry.get("inputs", {})
+    eff_design = str(inputs.get("design") or inputs.get("formula") or "")
+    eff_sample = inputs.get("sample_key") or inputs.get("donor_key")
+    tokens = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", eff_design))
+    quoted_names = set(re.findall(r"""Q\(\s*['"]([^'"]+)['"]\s*\)""", eff_design))
+    in_design = (batch_key in tokens) or (batch_key in quoted_names)
+    is_sample_key = (eff_sample == batch_key)
+    inputs["batch_key"] = batch_key
+    inputs["batch_key_in_design"] = in_design
+    return eff_design, in_design, is_sample_key
+
+
 def run_scrna(
     adata: Any,
     *,
@@ -58,6 +83,7 @@ def run_scrna(
     sample_key: str | None = None,
     formula: str | None = None,
     contrast: Any | None = None,
+    de_basis: str | None = "auto",
     tfs: Optional[Sequence[str | int]] = None,
     run_traj: bool = True,
     run_da: bool = True,
@@ -71,8 +97,10 @@ def run_scrna(
     """Run the zero-tuning scRNA-seq stack in a single call.
 
     Chains ``pp`` (Meniscus) -> ``embed`` (MERIDIAN) -> ``cluster`` (FISSURE) -> ``traj`` (Rheon),
-    plus ``da`` (Fulcrum) & ``de`` (Isocline) when ``condition``/``formula`` and ``donor``/``sample_key``
-    are supplied, and ``grn`` (Nomos) when ``tfs`` is given or ``run_grn=True``.
+    plus ``da`` (Fulcrum) & ``de`` (Isocline, using ``de_basis`` — condition-orthogonal
+    ``"within_donor_pca"`` by default) when ``condition``/``formula`` and ``donor``/``sample_key``
+    are supplied, and ``grn`` (Nomos, automatically forwarding ``split_key=donor`` when >=2 donors
+    exist) when ``tfs`` is given or ``run_grn=True``.
     """
     has_factor = condition is not None or formula is not None
     has_rep = donor is not None or sample_key is not None
@@ -93,6 +121,8 @@ def run_scrna(
         _sc.traj(target, device=device, random_state=seed, copy=False)
 
     has_design = has_factor and has_rep
+    warned_batch_omitted = False
+
     if has_design and run_da:
         da_contrast = contrast if isinstance(contrast, str) else None
         _sc.da(
@@ -107,6 +137,17 @@ def run_scrna(
             seed=seed,
             copy=False,
         )
+        if batch_key is not None:
+            eff_design, in_design, is_sample = _record_batch_design_note(target, "da", batch_key)
+            if not in_design and not is_sample and not warned_batch_omitted:
+                warnings.warn(
+                    f"batch_key={batch_key!r} was applied during pb.pp() preprocessing but is not "
+                    f"automatically added to the DA/DE design formula ({eff_design!r}). "
+                    "Pass an explicit `formula` (and `contrast`) to adjust for batch in DA/DE.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+                warned_batch_omitted = True
 
     if has_design and run_de:
         _sc.de(
@@ -116,12 +157,37 @@ def run_scrna(
             condition=condition,
             formula=formula,
             contrast=contrast,
+            basis=de_basis,
             backend="cpu" if device == "cpu" else "auto",
             copy=False,
         )
+        if batch_key is not None:
+            eff_design, in_design, is_sample = _record_batch_design_note(target, "de", batch_key)
+            if not in_design and not is_sample and not warned_batch_omitted:
+                warnings.warn(
+                    f"batch_key={batch_key!r} was applied during pb.pp() preprocessing but is not "
+                    f"automatically added to the DA/DE design formula ({eff_design!r}). "
+                    "Pass an explicit `formula` (and `contrast`) to adjust for batch in DA/DE.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+                warned_batch_omitted = True
 
     if tfs is not None or run_grn:
-        _sc.grn(target, tf_names=tfs, device=device, seed=seed, copy=False)
+        grn_split: str | None = None
+        split_cand = donor or sample_key
+        if split_cand is not None and split_cand in target.obs.columns:
+            col = target.obs[split_cand]
+            if col.isna().any():
+                warnings.warn(
+                    f"Skipping automatic donor split_key={split_cand!r} in pb.grn() because "
+                    f"adata.obs[{split_cand!r}] contains missing (NaN) values.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+            elif int(col.nunique()) >= 2:
+                grn_split = split_cand
+        _sc.grn(target, tf_names=tfs, split_key=grn_split, device=device, seed=seed, copy=False)
 
     return target
 
@@ -221,7 +287,7 @@ _GENOMICS_WORKFLOW_OPTIONAL: Dict[str, Tuple[str, ...]] = {
     "fastq_to_scrna": (
         "index_path", "fasta_path", "gtf_path", "save_index_path", "chemistry",
         "protocol_strand", "whitelist", "max_reads", "out_sam", "n_threads",
-        "batch_key", "condition", "donor", "sample_key", "formula", "contrast",
+        "batch_key", "condition", "donor", "sample_key", "formula", "contrast", "de_basis",
         "tfs", "run_traj", "run_da", "run_de", "run_grn", "test_intrinsic",
         "device", "seed", "copy",
     ),

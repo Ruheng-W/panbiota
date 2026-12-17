@@ -482,6 +482,25 @@ def _resolve_isocline_backend(backend: str) -> str:
         return "numpy"
 
 
+def _classify_isocline_status(de_table: Any, diagnostics: Dict[str, Any]) -> Tuple[str, int | None]:
+    """Distinguish completed DE inference from unestimable/unavailable inference (e.g., 0 residual df)."""
+    import numpy as np
+
+    d0_global = diagnostics.get("d0_global")
+    d0_is_nan = isinstance(d0_global, (float, np.floating)) and bool(np.isnan(d0_global))
+
+    has_finite_se = True
+    if "se" in de_table.columns and len(de_table) > 0:
+        se_vals = np.asarray(de_table["se"], dtype=np.float64)
+        has_finite_se = bool(np.any(np.isfinite(se_vals)))
+
+    if d0_is_nan or not has_finite_se:
+        return "unavailable", None
+
+    n_sig = int((de_table["padj"] < 0.05).sum()) if "padj" in de_table.columns else 0
+    return "completed", n_sig
+
+
 def de(
     adata: Any,
     *,
@@ -501,8 +520,10 @@ def de(
 ) -> Any:
     """Run donor-aware continuous single-cell differential expression with Isocline.
 
-    Pass ``basis=None`` (with ``strata_key=None``) to request global pseudobulk mode explicitly;
-    the default ``basis="auto"`` resolves ``adata.obsm["X_panbiota"]`` automatically.
+    With the default ``basis="auto"`` (and ``strata_key=None``), uses Isocline's condition-orthogonal
+    ``"within_donor_pca"`` basis to avoid condition-driven splitting of shared cell states into
+    disjoint micro-strata. Pass an explicit ``obsm`` key (e.g., ``basis="X_panbiota"``), discrete
+    ``strata_key="panbiota_cluster"``, or ``basis=None`` (global pseudobulk) to override.
     """
     isocline, spec, version = load_backend("de", caller="pb.de")
     t0 = time.perf_counter()
@@ -521,11 +542,7 @@ def de(
     )
 
     if basis == "auto":
-        if strata_key is not None:
-            basis_rep = None
-        else:
-            cand = schema.resolve_latent(target, use_rep=None, allow_X=True)
-            basis_rep = "auto" if cand == "X" else cand
+        basis_rep = None if strata_key is not None else "within_donor_pca"
     else:
         basis_rep = basis
 
@@ -548,11 +565,30 @@ def de(
         de_table.index = de_table["gene"].astype(str)
         de_table.index.name = None
     target.uns[schema.DE_UNS_KEY] = de_table
-    n_sig = int((de_table["padj"] < 0.05).sum()) if "padj" in de_table.columns else 0
+
+    diag = res.diagnostics if isinstance(getattr(res, "diagnostics", None), dict) else {}
+    if "basis_used" in diag:
+        effective_basis = diag["basis_used"]
+    elif diag.get("mode") in ("bulk_unified", "global_pseudobulk"):
+        effective_basis = None
+    else:
+        effective_basis = basis_rep
+    inference_status, n_sig = _classify_isocline_status(de_table, diag)
 
     outputs = [f"uns/{schema.DE_UNS_KEY}"]
     if d_key == "panbiota_sample":
         outputs.append("obs/panbiota_sample")
+
+    meta: Dict[str, Any] = {
+        "inference_status": inference_status,
+        "n_genes": int(len(de_table)),
+        "n_sig_fdr05": n_sig,
+        "isocline_mode": str(diag.get("mode", "unknown")),
+    }
+    if "n_strata_identifiable" in diag:
+        meta["n_strata_identifiable"] = int(diag["n_strata_identifiable"])
+    if "reference_measure_mode" in diag:
+        meta["reference_measure_mode"] = str(diag["reference_measure_mode"])
 
     schema.record_step(
         target,
@@ -563,14 +599,15 @@ def de(
             "donor_key": d_key,
             "formula": formula_str,
             "contrast": str(contrast_val),
-            "basis": basis_rep,
+            "basis": effective_basis,
+            "requested_basis": basis,
             "strata_key": strata_key,
             "layer": c_layer,
         },
         outputs=outputs,
         elapsed_s=time.perf_counter() - t0,
         slots_written={"de": f"uns/{schema.DE_UNS_KEY}"},
-        extra_meta={"n_genes": int(len(de_table)), "n_sig_fdr05": n_sig},
+        extra_meta=meta,
     )
     return (target, res) if return_result else target
 
@@ -799,10 +836,25 @@ def grn(
     )
     res.to_anndata(target, key=key_added)
 
-    n_edges = int(res.selected.sum()) if res.selected is not None else 0
+    if not compute_fdr:
+        grn_status = "disabled"
+        n_edges: int | None = None
+    elif res.selected is None:
+        grn_status = "unavailable"
+        n_edges = None
+    else:
+        grn_status = "completed"
+        n_edges = int(res.selected.sum())
+
+    split_key_rec = (
+        split_key if isinstance(split_key, str) else ("array" if split_key is not None else None)
+    )
     step_inputs: Dict[str, Any] = {
         "layer": expr_layer,
         "pseudotime": pt_arg if isinstance(pt_arg, str) else ("array" if pt_arg is not None else None),
+        "split_key": split_key_rec,
+        "compute_fdr": bool(compute_fdr),
+        "fdr_alpha": float(fdr_alpha),
         "n_tfs": len(res.tf_names),
         "device": device,
         "prior_aligned_by_name": prior_aligned,
@@ -821,7 +873,12 @@ def grn(
         outputs=[f"uns/{key_added}"],
         elapsed_s=time.perf_counter() - t0,
         slots_written={"grn": f"uns/{key_added}"},
-        extra_meta={"n_tfs": len(res.tf_names), "n_genes": len(res.gene_names), "n_selected_edges": n_edges},
+        extra_meta={
+            "inference_status": grn_status,
+            "n_tfs": len(res.tf_names),
+            "n_genes": len(res.gene_names),
+            "n_selected_edges": n_edges,
+        },
     )
     return (target, res) if return_result else target
 

@@ -55,6 +55,7 @@ def _cmd_run_scrna(args: argparse.Namespace) -> int:
         sample_key=args.sample_key,
         formula=args.formula,
         contrast=args.contrast,
+        de_basis=None if args.de_basis == 'none' else args.de_basis,
         tfs=tfs,
         run_traj=not args.no_traj,
         run_grn=args.run_grn,
@@ -115,6 +116,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sc.add_argument("--sample-key", default=None, help="Explicit sample column for DA/DE.")
     p_sc.add_argument("--formula", default=None, help="Explicit patsy design formula.")
     p_sc.add_argument("--contrast", default=None, help="Explicit contrast column/term for DA/DE.")
+    p_sc.add_argument("--de-basis", default="auto", help="Isocline DE basis (auto, within_donor_pca, X_panbiota, or none).")
     p_sc.add_argument("--tfs", default=None, help="Comma-separated TF names for Nomos GRN.")
     p_sc.add_argument("--no-traj", action="store_true", help="Skip Rheon trajectory inference.")
     p_sc.add_argument("--run-grn", action="store_true", help="Run Nomos GRN inference.")

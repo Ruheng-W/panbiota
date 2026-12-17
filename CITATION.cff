@@ -1,7 +1,7 @@
 cff-version: 1.2.0
 message: "If you use PANBIOTA in your research, please cite it as below."
 title: "PANBIOTA: Unified Zero-Tuning Computational Biology Ecosystem and Canonical Workflow Layer"
-version: "0.1.1"
+version: "0.1.2"
 date-released: "2026-12-16"
 license: MIT
 authors:

@@ -368,3 +368,138 @@ def test_live_grn_dataframe_prior_permutation_invariance():
     assert res_a.tf_names == res_b.tf_names
     assert res_a.gene_names == res_b.gene_names
     assert np.allclose(res_a.weights, res_b.weights, atol=1e-6)
+
+
+@pytest.mark.skipif(
+    not _has("meniscus", "isocline"),
+    reason="Meniscus/Isocline backends not installed",
+)
+def test_live_case_control_de_power_parity_and_unavailable_status(tmp_path: Path):
+    """Verify pb.de default basis achieves full parity with standalone Isocline on case-control DE
+    and reports inference_status='unavailable' (not 0 hits) when residual df == 0."""
+    import isocline
+
+    rng = np.random.default_rng(2026)
+    n_donors, per_d, n_genes = 8, 100, 120
+    base = rng.gamma(1.8, 1.2, size=(3, n_genes))
+    for k in range(3):
+        base[k, k * 20 : (k + 1) * 20] += 5.0
+
+    rows, ds, cs = [], [], []
+    for d in range(n_donors):
+        cond = "ctrl" if d < 4 else "stim"
+        donor_shift = np.exp(rng.normal(0, 0.25, size=n_genes))
+        cts = rng.choice(3, size=per_d)
+        for c in cts:
+            rate = base[c] * donor_shift
+            if cond == "stim":
+                rate[80:95] *= 2.5  # 15 planted DE genes
+            rows.append(rng.poisson(rate))
+            ds.append(f"d{d}")
+            cs.append(cond)
+
+    adata = ad.AnnData(
+        X=sp.csr_matrix(np.asarray(rows, dtype=np.float32)),
+        obs=pd.DataFrame({"donor": ds, "cond": cs}, index=[f"c{i}" for i in range(len(ds))]),
+        var=pd.DataFrame(index=[f"G{j}" for j in range(n_genes)]),
+    )
+    # Run pb.pp without batch_key (putting condition signal into X_panbiota)
+    pb.pp(adata, device="cpu", seed=0)
+    _, res_pb = pb.de(adata, condition="cond", donor="donor", return_result=True)
+    res_iso = isocline.de(adata, donor_key="donor", formula="~ cond", contrast="cond", basis="within_donor_pca", layer="counts")
+
+    true_set = {f"G{j}" for j in range(80, 95)}
+    sig_pb = set(res_pb.table.loc[res_pb.table["padj"] < 0.05, "gene"])
+    sig_iso = set(res_iso.table.loc[res_iso.table["padj"] < 0.05, "gene"])
+    assert sig_pb == sig_iso, "pb.de(basis='auto') must match standalone Isocline within_donor_pca exactly"
+    assert len(sig_pb & true_set) >= 12, f"Expected high planted DE power, got {len(sig_pb & true_set)}/15"
+
+    h_de = schema.get_history(adata)[-1]
+    assert h_de["inputs"]["basis"] == "within_donor_pca"
+    assert h_de["meta"]["inference_status"] == "completed"
+    assert h_de["meta"]["n_sig_fdr05"] == len(sig_pb)
+
+    # Now test 2-donor (0 residual df) dataset -> inference_status == "unavailable", n_sig_fdr05 is None
+    ad_2d = adata[adata.obs["donor"].isin(["d0", "d4"])].copy()
+    pb.de(ad_2d, condition="cond", donor="donor")
+    h_2d = schema.get_history(ad_2d)[-1]
+    assert h_2d["meta"]["inference_status"] == "unavailable"
+    assert h_2d["meta"]["n_sig_fdr05"] is None
+    p_h5 = tmp_path / "two_donor_de.h5ad"
+    schema.write_h5ad(ad_2d, p_h5)
+    assert schema.get_history(ad.read_h5ad(p_h5))[-1]["meta"]["n_sig_fdr05"] is None
+
+
+@pytest.mark.skipif(
+    not _has("meniscus", "meridian", "fissure", "nomos"),
+    reason="Meniscus/MERIDIAN/FISSURE/Nomos backends not installed",
+)
+def test_live_grn_donor_split_key_and_inference_statuses():
+    """Verify run_scrna forwards donor as split_key to pb.grn (controlling donor-confounded FPs)
+    and records disabled/unavailable/completed statuses accurately."""
+    rng = np.random.default_rng(1337)
+    n_donors, per_d, n_genes = 8, 60, 40
+    # Strong shared donor-level latent factors across genes 0..19 (induce spurious correlation across cells!)
+    # plus genuine within-donor causal regulation TF G0 -> G20, G21, G22
+    rows, donors = [], []
+    for d in range(n_donors):
+        z_donor = rng.normal(0.0, 1.5)
+        for _ in range(per_d):
+            base = np.full(n_genes, 1.5, dtype=np.float64)
+            # Donor-shared confounding factor on genes 0..19
+            base[:20] *= np.exp(0.6 * z_donor)
+            # True within-donor TF activity for G0 -> G20..G23
+            tf0 = rng.gamma(shape=2.0, scale=2.0)
+            base[0] = 1.0 + tf0
+            base[20:24] = 0.5 + 1.5 * tf0
+            rows.append(rng.poisson(np.clip(base, 0.05, 100.0)))
+            donors.append(f"donor_{d}")
+
+    adata = ad.AnnData(
+        X=sp.csr_matrix(np.asarray(rows, dtype=np.float32)),
+        obs=pd.DataFrame({"donor": donors}, index=[f"cell_{i}" for i in range(len(donors))]),
+        var=pd.DataFrame(index=[f"G{j}" for j in range(n_genes)]),
+    )
+    tfs = ["G0", "G1", "G2", "G3"]
+
+    # Run via run_scrna with donor -> automatically forwards split_key="donor"
+    pb.run_scrna(
+        adata,
+        donor="donor",
+        tfs=tfs,
+        run_traj=False,
+        run_da=False,
+        run_de=False,
+        run_grn=True,
+        device="cpu",
+        seed=0,
+    )
+    h_grn = schema.get_history(adata)[-1]
+    assert h_grn["step"] == "grn"
+    assert h_grn["inputs"]["split_key"] == "donor"
+    assert h_grn["inputs"]["compute_fdr"] is True
+    assert h_grn["meta"]["inference_status"] == "completed"
+    assert isinstance(h_grn["meta"]["n_selected_edges"], int)
+
+    # Compare against cell-split (no split_key) on the same donor-confounded data
+    _, res_cell = pb.grn(adata.copy(), tf_names=tfs, split_key=None, device="cpu", seed=0, return_result=True)
+    # Count false discoveries among donor-confounded genes (1..19) for confounded TFs (G1, G2, G3)
+    sel_donor = np.asarray(adata.uns["nomos"]["selected"], dtype=bool)
+    sel_cell = np.asarray(res_cell.selected, dtype=bool)
+    fp_donor = int(sel_donor[1:, 1:20].sum())
+    fp_cell = int(sel_cell[1:, 1:20].sum())
+    assert fp_donor <= fp_cell, f"Donor split_key should not increase donor-confounded FPs ({fp_donor} vs {fp_cell})"
+
+    # compute_fdr=False -> disabled, n_selected_edges is None
+    ad_dis = pb.grn(adata.copy(), tf_names=tfs, compute_fdr=False, device="cpu", seed=0)
+    h_dis = schema.get_history(ad_dis)[-1]
+    assert h_dis["meta"]["inference_status"] == "disabled"
+    assert h_dis["meta"]["n_selected_edges"] is None
+
+    # Degenerate 1-donor split_key -> unavailable, n_selected_edges is None
+    ad_1d = adata.copy()
+    ad_1d.obs["one_donor"] = "only"
+    pb.grn(ad_1d, tf_names=tfs, split_key="one_donor", compute_fdr=True, device="cpu", seed=0)
+    h_1d = schema.get_history(ad_1d)[-1]
+    assert h_1d["meta"]["inference_status"] == "unavailable"
+    assert h_1d["meta"]["n_selected_edges"] is None

@@ -609,3 +609,252 @@ def test_grn_numpy_integer_tf_indices_with_dataframe_and_array_priors():
         raw = prior_canonical.to_numpy()
         pb.grn(adata.copy(), tf_names=tf_arr, prior=raw)
         assert np.allclose(captured[-1], raw)
+
+
+def test_de_defaults_to_within_donor_pca_and_records_status(tmp_path: Path):
+    adata = _make_toy_adata(n_obs=24, n_vars=6)
+    adata.obsm["X_panbiota"] = np.ones((adata.n_obs, 4), dtype=np.float32)
+    seen = []
+
+    def make_fake_de(d0_val: float, se_val: float, basis_used: str):
+        def _fake_de(target, **kwargs):
+            seen.append(kwargs)
+            tbl = pd.DataFrame({
+                "gene": list(target.var_names),
+                "log2fc": np.zeros(target.n_vars),
+                "se": np.full(target.n_vars, se_val),
+                "pval": np.full(target.n_vars, 0.001 if np.isfinite(se_val) else 1.0),
+                "padj": np.full(target.n_vars, 0.01 if np.isfinite(se_val) else 1.0),
+            })
+            return SimpleNamespace(
+                table=tbl,
+                diagnostics={
+                    "mode": "continuous_manifold" if np.isfinite(d0_val) else "continuous_manifold_global_fallback",
+                    "basis_used": basis_used,
+                    "d0_global": d0_val,
+                    "n_strata_identifiable": 3 if np.isfinite(d0_val) else 0,
+                    "reference_measure_mode": "shared_support",
+                },
+            )
+        return _fake_de
+
+    # 1. Default basis="auto" uses Isocline's condition-orthogonal within_donor_pca
+    fake_mod_ok = SimpleNamespace(de=make_fake_de(5.0, 0.2, "within_donor_pca"))
+    with mock.patch("panbiota.sc.load_backend", return_value=(fake_mod_ok, pb.TOOLS_BY_KEY["de"], "0.1.0")):
+        out = pb.de(adata, condition="condition", donor="donor", copy=True)
+    assert seen[-1]["basis"] == "within_donor_pca"
+    h = schema.get_history(out)[-1]
+    assert h["inputs"]["basis"] == "within_donor_pca"
+    assert h["meta"]["inference_status"] == "completed"
+    assert h["meta"]["n_sig_fdr05"] == 6
+
+    # 2. Explicit basis="X_panbiota" is honored
+    fake_mod_xpb = SimpleNamespace(de=make_fake_de(5.0, 0.2, "obsm:X_panbiota"))
+    with mock.patch("panbiota.sc.load_backend", return_value=(fake_mod_xpb, pb.TOOLS_BY_KEY["de"], "0.1.0")):
+        out_xpb = pb.de(adata, condition="condition", donor="donor", basis="X_panbiota", copy=True)
+    assert seen[-1]["basis"] == "X_panbiota"
+    assert schema.get_history(out_xpb)[-1]["inputs"]["basis"] == "obsm:X_panbiota"
+
+    # 3. Unestimable dispersion (d0_global=nan, se=nan) records inference_status="unavailable" & n_sig_fdr05=None
+    fake_mod_unavail = SimpleNamespace(de=make_fake_de(float("nan"), float("nan"), "within_donor_pca"))
+    with mock.patch("panbiota.sc.load_backend", return_value=(fake_mod_unavail, pb.TOOLS_BY_KEY["de"], "0.1.0")):
+        out_u = pb.de(adata, condition="condition", donor="donor", copy=True)
+    hu = schema.get_history(out_u)[-1]
+    assert hu["meta"]["inference_status"] == "unavailable"
+    assert hu["meta"]["n_sig_fdr05"] is None
+
+    # Survives .h5ad round-trip cleanly with None preserved
+    p_h5 = tmp_path / "de_unavail.h5ad"
+    schema.write_h5ad(out_u, p_h5)
+    reloaded = ad.read_h5ad(p_h5)
+    hu_r = schema.get_history(reloaded)[-1]
+    assert hu_r["meta"]["inference_status"] == "unavailable"
+    assert hu_r["meta"]["n_sig_fdr05"] is None
+
+
+def test_grn_inference_status_disabled_unavailable_completed_and_provenance(tmp_path: Path):
+    adata = _make_toy_adata(n_obs=24, n_vars=4)
+
+    def make_fake_grn(selected_val):
+        class FakeRes:
+            tf_names = ["G0"]
+            gene_names = list(adata.var_names)
+            selected = selected_val
+
+            def to_anndata(self, target, key="nomos"):
+                target.uns[key] = {"selected": np.zeros((1, 4), dtype=bool) if selected_val is None else selected_val}
+
+        return SimpleNamespace(fit=lambda target, **kw: FakeRes())
+
+    # 1. compute_fdr=False -> disabled, n_selected_edges=None
+    with mock.patch("panbiota.sc.load_backend", return_value=(make_fake_grn(None), pb.TOOLS_BY_KEY["grn"], "1.4.0")):
+        ad_dis = pb.grn(adata, tf_names=["G0"], split_key="donor", compute_fdr=False, fdr_alpha=0.1, copy=True)
+    hd = schema.get_history(ad_dis)[-1]
+    assert hd["inputs"]["split_key"] == "donor"
+    assert hd["inputs"]["compute_fdr"] is False
+    assert hd["inputs"]["fdr_alpha"] == 0.1
+    assert hd["meta"]["inference_status"] == "disabled"
+    assert hd["meta"]["n_selected_edges"] is None
+
+    # 2. compute_fdr=True but selected=None -> unavailable, n_selected_edges=None
+    with mock.patch("panbiota.sc.load_backend", return_value=(make_fake_grn(None), pb.TOOLS_BY_KEY["grn"], "1.4.0")):
+        ad_un = pb.grn(adata, tf_names=["G0"], split_key="donor", compute_fdr=True, copy=True)
+    hu = schema.get_history(ad_un)[-1]
+    assert hu["meta"]["inference_status"] == "unavailable"
+    assert hu["meta"]["n_selected_edges"] is None
+
+    # 3. compute_fdr=True with selected array -> completed, integer count (even when 0)
+    with mock.patch("panbiota.sc.load_backend", return_value=(make_fake_grn(np.zeros((1, 4), dtype=bool)), pb.TOOLS_BY_KEY["grn"], "1.4.0")):
+        ad_ok = pb.grn(adata, tf_names=["G0"], split_key="donor", compute_fdr=True, copy=True)
+    hok = schema.get_history(ad_ok)[-1]
+    assert hok["meta"]["inference_status"] == "completed"
+    assert hok["meta"]["n_selected_edges"] == 0
+
+    # Round-trip None cleanly through write_h5ad
+    p_h5 = tmp_path / "grn_disabled.h5ad"
+    schema.write_h5ad(ad_dis, p_h5)
+    reloaded = ad.read_h5ad(p_h5)
+    assert schema.get_history(reloaded)[-1]["meta"]["n_selected_edges"] is None
+
+
+def test_run_scrna_forwards_donor_split_key_de_basis_and_warns_batch_omitted():
+    adata = _make_toy_adata(n_obs=24, n_vars=6)
+    seen: dict[str, dict] = {}
+
+    def fake_pp(target, **kw):
+        target.obsm["X_panbiota"] = np.ones((target.n_obs, 4), dtype=np.float32)
+        schema.record_step(target, step="pp", package="meniscus-sc", version="0.5.0", inputs=kw, outputs=[], elapsed_s=0.0)
+        return target
+
+    def fake_embed(target, **kw):
+        target.obsm["X_meridian"] = np.zeros((target.n_obs, 2), dtype=np.float32)
+        schema.record_step(target, step="embed", package="meridian-embed", version="0.6.0", inputs=kw, outputs=[], elapsed_s=0.0)
+        return target
+
+    def fake_cluster(target, **kw):
+        target.obs["panbiota_cluster"] = pd.Categorical(["0"] * target.n_obs)
+        schema.record_step(target, step="cluster", package="fissure-cluster", version="0.4.1", inputs=kw, outputs=[], elapsed_s=0.0)
+        return target
+
+    def fake_da(target, **kw):
+        seen["da"] = kw
+        design_str = kw["design"] or f"~ {kw['condition']}"
+        schema.record_step(target, step="da", package="fulcrum-sc", version="0.5.0", inputs={"design": design_str}, outputs=[], elapsed_s=0.0)
+        return target
+
+    def fake_de(target, **kw):
+        seen["de"] = kw
+        formula_str = kw["formula"] or f"~ {kw['condition']}"
+        schema.record_step(target, step="de", package="isocline", version="0.1.0", inputs={"formula": formula_str, "basis": kw["basis"]}, outputs=[], elapsed_s=0.0)
+        return target
+
+    def fake_grn(target, **kw):
+        seen["grn"] = kw
+        schema.record_step(target, step="grn", package="nomos-grn", version="1.4.0", inputs={"split_key": kw.get("split_key")}, outputs=[], elapsed_s=0.0)
+        return target
+
+    with mock.patch("panbiota.pipelines._sc.pp", side_effect=fake_pp), \
+         mock.patch("panbiota.pipelines._sc.embed", side_effect=fake_embed), \
+         mock.patch("panbiota.pipelines._sc.cluster", side_effect=fake_cluster), \
+         mock.patch("panbiota.pipelines._sc.da", side_effect=fake_da), \
+         mock.patch("panbiota.pipelines._sc.de", side_effect=fake_de), \
+         mock.patch("panbiota.pipelines._sc.grn", side_effect=fake_grn):
+        # 1. batch_key without batch in formula warns and logs batch_key_in_design=False; donor forwards to grn split_key; de_basis forwards to de
+        with pytest.warns(UserWarning, match="not automatically added to the DA/DE design formula"):
+            out = pb.run_scrna(
+                adata,
+                batch_key="batch",
+                condition="condition",
+                donor="donor",
+                de_basis="X_panbiota",
+                tfs=["G0"],
+                run_traj=False,
+                copy=True,
+            )
+        assert seen["de"]["basis"] == "X_panbiota"
+        assert seen["grn"]["split_key"] == "donor"
+        hist_by_step = {h["step"]: h for h in schema.get_history(out)}
+        assert hist_by_step["da"]["inputs"]["batch_key"] == "batch"
+        assert hist_by_step["da"]["inputs"]["batch_key_in_design"] is False
+        assert hist_by_step["de"]["inputs"]["batch_key"] == "batch"
+        assert hist_by_step["de"]["inputs"]["batch_key_in_design"] is False
+
+        # 2. Explicit formula including batch_key produces NO batch omission warning and logs batch_key_in_design=True
+        import warnings
+        with warnings.catch_warnings(record=True) as rec:
+            warnings.simplefilter("always")
+            out2 = pb.run_scrna(
+                adata,
+                batch_key="batch",
+                donor="donor",
+                formula="~ condition + batch",
+                contrast="condition",
+                tfs=["G0"],
+                run_traj=False,
+                copy=True,
+            )
+        batch_warns = [w for w in rec if "not automatically added" in str(w.message)]
+        assert len(batch_warns) == 0
+        hist2 = {h["step"]: h for h in schema.get_history(out2)}
+        assert hist2["da"]["inputs"]["batch_key_in_design"] is True
+        assert hist2["de"]["inputs"]["batch_key_in_design"] is True
+
+        # 3. Single-donor dataset does not forward degenerate 1-level split_key to grn
+        ad_one = adata.copy()
+        ad_one.obs["donor"] = "only_one"
+        pb.run_scrna(ad_one, donor="donor", tfs=["G0"], run_traj=False, run_da=False, run_de=False, run_grn=True)
+        assert seen["grn"]["split_key"] is None
+
+
+def test_run_scrna_nan_donor_warns_and_batch_equal_donor_no_rank_deficient_advice():
+    adata = _make_toy_adata(n_obs=24, n_vars=6)
+    seen: dict[str, dict] = {}
+
+    def fake_pp(target, **kw):
+        target.obsm["X_panbiota"] = np.ones((target.n_obs, 4), dtype=np.float32)
+        schema.record_step(target, step="pp", package="meniscus-sc", version="0.5.0", inputs=kw, outputs=[], elapsed_s=0.0)
+        return target
+
+    def fake_embed(target, **kw):
+        target.obsm["X_meridian"] = np.zeros((target.n_obs, 2), dtype=np.float32)
+        schema.record_step(target, step="embed", package="meridian-embed", version="0.6.0", inputs=kw, outputs=[], elapsed_s=0.0)
+        return target
+
+    def fake_cluster(target, **kw):
+        target.obs["panbiota_cluster"] = pd.Categorical(["0"] * target.n_obs)
+        schema.record_step(target, step="cluster", package="fissure-cluster", version="0.4.1", inputs=kw, outputs=[], elapsed_s=0.0)
+        return target
+
+    def fake_da(target, **kw):
+        schema.record_step(
+            target, step="da", package="fulcrum-sc", version="0.5.0",
+            inputs={"design": "~ condition", "sample_key": kw["donor"]}, outputs=[], elapsed_s=0.0,
+        )
+        return target
+
+    def fake_grn(target, **kw):
+        seen["grn"] = kw
+        schema.record_step(target, step="grn", package="nomos-grn", version="1.4.0", inputs={"split_key": kw.get("split_key")}, outputs=[], elapsed_s=0.0)
+        return target
+
+    with mock.patch("panbiota.pipelines._sc.pp", side_effect=fake_pp), \
+         mock.patch("panbiota.pipelines._sc.embed", side_effect=fake_embed), \
+         mock.patch("panbiota.pipelines._sc.cluster", side_effect=fake_cluster), \
+         mock.patch("panbiota.pipelines._sc.da", side_effect=fake_da), \
+         mock.patch("panbiota.pipelines._sc.grn", side_effect=fake_grn):
+        # F2: missing (NaN) donor values warn and do NOT forward split_key into Nomos
+        ad_nan = adata.copy()
+        ad_nan.obs.loc[ad_nan.obs.index[0], "donor"] = np.nan
+        with pytest.warns(UserWarning, match="contains missing"):
+            pb.run_scrna(ad_nan, donor="donor", tfs=["G0"], run_traj=False, run_da=False, run_de=False, run_grn=True)
+        assert seen["grn"]["split_key"] is None
+
+        # F3: batch_key == donor (unpaired replicate key) must NOT advise adding donor to ~ condition (rank-deficient)
+        import warnings
+        with warnings.catch_warnings(record=True) as rec:
+            warnings.simplefilter("always")
+            out = pb.run_scrna(adata, batch_key="donor", condition="condition", donor="donor", run_traj=False, run_de=False, copy=True)
+        assert not any("not automatically added" in str(w.message) for w in rec)
+        h_da = [h for h in schema.get_history(out) if h["step"] == "da"][0]
+        assert h_da["inputs"]["batch_key"] == "donor"
+        assert h_da["inputs"]["batch_key_in_design"] is False
