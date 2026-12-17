@@ -44,6 +44,7 @@ pip install "panbiota[scrna]"     # Single-cell RNA-seq stack (7 methods)
 pip install "panbiota[spatial]"   # Spatial transcriptomics (SOLSTICE + MERIDIAN)
 pip install "panbiota[sc]"        # Full single-cell, spatial & ATAC stack (10 methods)
 pip install "panbiota[genomics]"  # Read mapping, assembly, variants, annotation, homology & phylogeny (7 methods)
+pip install "panbiota[trio]"      # One-click proband/duo/trio phased assembly & joint calling (CARINA + CHIASM)
 pip install "panbiota[explore]"   # Optional Orrery billion-scale observatory
 ```
 
@@ -113,12 +114,27 @@ res = pb.run_genomics(
 )
 ```
 
-### 4. Command-Line Interface
+### 4. One-Click Proband / Trio (and experimental Duo) Phased Calling (`CARINA` + `CHIASM`)
+
+```python
+# Zero external binaries (no minimap2, samtools, hifiasm, yak, bgzip, or tabix)
+res = pb.call_trio(  # or pb.trio_call(...)
+    ref="reference.fa.gz",
+    proband="child.hifi.fastq.gz",
+    maternal="mother.hifi.fastq.gz",
+    paternal="father.hifi.fastq.gz",
+    out_vcf="trio_phased.vcf.gz",
+)
+print(res.mode, res.n_snp, res.n_indel, res.n_sv, res.n_denovo)
+```
+
+### 5. Command-Line Interface
 
 ```bash
 panbiota doctor
 panbiota run-scrna raw_counts.h5ad -o processed.h5ad --condition label --donor replicate
 panbiota run-spatial visium.h5ad -o visium_processed.h5ad
+panbiota trio-call --ref ref.fa --proband child.fq.gz --maternal mom.fq.gz --paternal dad.fq.gz -o trio.vcf.gz
 panbiota info processed.h5ad
 ```
 
@@ -158,9 +174,9 @@ Measured end-to-end on real public datasets with zero subsampling and zero tunin
 | **SOLSTICE** | `solstice-spatial>=0.5.0` | `pb.spatial` | Spatial | Spatial domains, SVGs & cell-cell signaling |
 | **INTAGLIO** | `intaglio-atac>=0.1.0` | `pb.atac` | Epigenomics | Peak-free scATAC embedding, TF footprinting & cis-linking |
 | **VERNIER** | `vernier-sc>=0.2.0` | `pb.map` | Sequencing | Blind-chemistry single-cell short- & long-read mapper/quantifier |
-| **Carina** | `carina-asm>=0.2.0` | `pb.assemble_genome` | Genomics | Haplotype-resolved de novo genome assembly |
+| **Carina** | `carina-asm>=0.4.0` | `pb.assemble_genome`, `pb.call_trio` | Genomics | Haplotype-resolved de novo genome assembly |
 | **WEFT** | `weft-asm>=0.2.0` | `pb.assemble_transcriptome` | Transcriptomics | De novo & reference-guided isoform transcriptome assembly |
-| **CHIASM** | `chiasm>=1.1.0` | `pb.call_variants` | Genomics | Unified SNP, indel, mosaic & structural variant calling |
+| **CHIASM** | `chiasm>=1.4.0` | `pb.call_variants`, `pb.call_trio` | Genomics | Unified SNP, indel, mosaic & structural variant calling |
 | **SCANSION** | `scansion>=1.0.0` | `pb.annotate` | Genomics | Zero-retrain eukaryotic & prokaryotic gene prediction |
 | **PARALLAX** | `parallax-align>=0.7.0` | `pb.search` | Homology | Structure-aware translated DNA & protein remote homology search |
 | **CLADON** | `cladon>=1.0.0` | `pb.align`, `pb.tree` | Phylogenetics | Structure-aware multiple sequence alignment & ML phylogeny |

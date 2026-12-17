@@ -6,7 +6,7 @@ from typing import Any
 
 from ._registry import CORE_TOOLS, TOOLS, TOOLS_BY_KEY, MissingBackendError, ToolSpec
 
-__version__ = "0.1.2"
+__version__ = "0.2.0"
 
 _LAZY_EXPORTS = {
     # Modules
@@ -27,6 +27,9 @@ _LAZY_EXPORTS = {
     "assemble_genome": ("panbiota.genomics", "assemble_genome"),
     "assemble_transcriptome": ("panbiota.genomics", "assemble_transcriptome"),
     "call_variants": ("panbiota.genomics", "call_variants"),
+    "call_trio": ("panbiota.trio", "call_trio"),
+    "trio_call": ("panbiota.trio", "trio_call"),
+    "TrioCallResult": ("panbiota.trio", "TrioCallResult"),
     "annotate": ("panbiota.genomics", "annotate"),
     "index_proteins": ("panbiota.genomics", "index_proteins"),
     "search": ("panbiota.genomics", "search"),

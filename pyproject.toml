@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "panbiota"
-version = "0.1.2"
+version = "0.2.0"
 description = "PANBIOTA: Unified zero-tuning computational biology ecosystem and canonical AnnData/sequence workflow layer across 16 methods."
 readme = "README.md"
 license = "MIT"
@@ -76,14 +76,18 @@ sc = [
     "intaglio-atac>=0.1.0",
     "vernier-sc>=0.2.0",
 ]
+trio = [
+    "carina-asm>=0.4.0",
+    "chiasm>=1.4.0",
+]
 genomics = [
     "parallax-align>=0.7.0",
     "vernier-sc>=0.2.0",
     "weft-asm>=0.2.0",
-    "chiasm>=1.1.0",
+    "chiasm>=1.4.0",
     "cladon>=1.0.0",
     "scansion>=1.0.0",
-    "carina-asm>=0.2.0",
+    "carina-asm>=0.4.0",
 ]
 explore = [
     "orrery-sc>=0.1.0",
@@ -101,10 +105,10 @@ all = [
     "intaglio-atac>=0.1.0",
     "vernier-sc>=0.2.0",
     "weft-asm>=0.2.0",
-    "chiasm>=1.1.0",
+    "chiasm>=1.4.0",
     "cladon>=1.0.0",
     "scansion>=1.0.0",
-    "carina-asm>=0.2.0",
+    "carina-asm>=0.4.0",
     "orrery-sc>=0.1.0",
 ]
 gpu = [

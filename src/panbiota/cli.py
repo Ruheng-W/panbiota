@@ -1,4 +1,4 @@
-"""Command-line interface for PANBIOTA (`panbiota doctor`, `run-scrna`, `run-spatial`, `info`)."""
+"""Command-line interface for PANBIOTA (`panbiota doctor`, `run-scrna`, `run-spatial`, `trio-call`, `info`)."""
 from __future__ import annotations
 
 import argparse
@@ -89,6 +89,28 @@ def _cmd_run_spatial(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_trio_call(args: argparse.Namespace) -> int:
+    from .trio import call_trio
+
+    res = call_trio(
+        ref=args.ref,
+        proband=args.proband,
+        out_vcf=args.output,
+        maternal=args.maternal,
+        paternal=args.paternal,
+        proband_name=args.proband_name,
+        maternal_name=args.maternal_name,
+        paternal_name=args.paternal_name,
+        region=args.region,
+        workdir=args.workdir,
+        keep_workdir=args.keep_workdir,
+        threads=args.threads,
+        verbose=args.verbose,
+    )
+    print(json.dumps(res.to_dict(), indent=2))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="panbiota",
@@ -134,6 +156,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_sp.add_argument("--device", default="auto", help="Compute device (auto, cpu, cuda).")
     p_sp.add_argument("--seed", type=int, default=0, help="Random seed.")
     p_sp.set_defaults(func=_cmd_run_spatial)
+
+    p_tc = sub.add_parser(
+        "trio-call",
+        help="One-click unaligned proband/duo/trio assembly, native lift-over, and unified phased VCF calling.",
+    )
+    p_tc.add_argument("--ref", required=True, help="Reference genome FASTA path (.gz supported).")
+    p_tc.add_argument("--proband", required=True, help="Unaligned proband reads (FASTQ/FASTA/uBAM, .gz supported).")
+    p_tc.add_argument("--maternal", default=None, help="Optional unaligned maternal reads (FASTQ/FASTA/uBAM).")
+    p_tc.add_argument("--paternal", default=None, help="Optional unaligned paternal reads (FASTQ/FASTA/uBAM).")
+    p_tc.add_argument("-o", "--output", required=True, help="Output unified phased VCF path (.vcf or .vcf.gz).")
+    p_tc.add_argument("--proband-name", default="PROBAND", help="Proband sample column name (default: PROBAND).")
+    p_tc.add_argument("--maternal-name", default="MATERNAL", help="Maternal sample column name (default: MATERNAL).")
+    p_tc.add_argument("--paternal-name", default="PATERNAL", help="Paternal sample column name (default: PATERNAL).")
+    p_tc.add_argument("--region", default="", help="Optional genomic region filter.")
+    p_tc.add_argument("--workdir", default=None, help="Optional working directory to persist intermediate haplotypes/BAMs.")
+    p_tc.add_argument("--keep-workdir", action="store_true", help="Keep auto-created temporary working directory.")
+    p_tc.add_argument("-t", "--threads", type=int, default=None, help="CPU thread count.")
+    p_tc.add_argument("-v", "--verbose", action="store_true", help="Print detailed stage diagnostics.")
+    p_tc.set_defaults(func=_cmd_trio_call)
 
     return parser
 

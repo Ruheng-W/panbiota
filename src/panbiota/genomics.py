@@ -110,11 +110,15 @@ def assemble_genome(
     out_fasta: str | Path,
     *,
     reads2: str | Path | None = None,
+    maternal: str | Path | None = None,
+    paternal: str | Path | None = None,
+    out_hap1: str | Path | None = None,
+    out_hap2: str | Path | None = None,
     out_gfa: str | Path | None = None,
     out_stats: str | Path | None = None,
     threads: int | None = None,
 ) -> Any:
-    """Assemble a haplotype-resolved genome de novo from short, long, or hybrid reads with Carina."""
+    """Assemble a haplotype-resolved genome de novo (with optional trio/duo hap-mer binning) with Carina."""
     carina, _, _ = load_backend("assemble_genome", caller="pb.assemble_genome")
     kwargs: Dict[str, Any] = {
         "reads": reads,
@@ -123,6 +127,14 @@ def assemble_genome(
         "out_gfa": out_gfa,
         "out_stats": out_stats,
     }
+    for k, v in (
+        ("maternal", maternal),
+        ("paternal", paternal),
+        ("out_hap1", out_hap1),
+        ("out_hap2", out_hap2),
+    ):
+        if v is not None:
+            kwargs[k] = v
     if threads is not None:
         kwargs["threads"] = threads
     return carina.assemble(**kwargs)
