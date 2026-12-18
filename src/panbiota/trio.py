@@ -425,11 +425,11 @@ def call_trio(
             reserved_names.append("maternal.bam")
         if has_pat:
             reserved_names.append("paternal.bam")
-        active_inputs: list[tuple[str, Path]] = [("Reference", ref_p), ("Proband", prob_p)]
-        if mat_p is not None:
-            active_inputs.append(("Maternal", mat_p))
-        if pat_p is not None:
-            active_inputs.append(("Paternal", pat_p))
+        active_inputs: list[tuple[str, Path]] = [("Reference", Path(ref)), ("Proband", Path(proband))]
+        if maternal is not None:
+            active_inputs.append(("Maternal", Path(maternal)))
+        if paternal is not None:
+            active_inputs.append(("Paternal", Path(paternal)))
         _check_no_workdir_collision(active_inputs, wd, tuple(reserved_names))
 
         ref_p = _prepare_indexed_reference(ref_p, wd)
@@ -486,6 +486,11 @@ def call_trio(
         if has_pat:
             jobs.append((str(pat_p), str(pat_bam), paternal_name, 0, False))
             job_keys.append("paternal")
+
+        for _, out_bam, _, _, _ in jobs:
+            bam_p = Path(out_bam)
+            _unlink_if_exists(bam_p)
+            _unlink_if_exists(Path(f"{out_bam}.bai"))
 
         aln_list = chiasm.align_batch_to_bam(str(ref_p), jobs, threads=n_threads)
         align_stats = {k: st.to_dict() for k, st in zip(job_keys, aln_list)}

@@ -263,6 +263,30 @@ def test_call_trio_and_prepare_ref_reject_workdir_input_collisions(tmp_path: Pat
         ext_link.unlink()
         target_fa.unlink()
 
+        # Outgoing symlink at a reserved BAM name inside workdir passed directly as proband must be rejected
+        ext_child = tmp_path / "child.fq.gz"
+        ext_child_payload = b"@r_ext\nACGTACGT\n+\nIIIIIIII\n"
+        ext_child.write_bytes(ext_child_payload)
+        bam_symlink = wd / "proband.bam"
+        bam_symlink.symlink_to(ext_child)
+        with mock.patch.object(pb_trio, "_unlink_if_exists", wraps=pb_trio._unlink_if_exists) as unlink_spy:
+            with pytest.raises(ValueError, match="workdir"):
+                pb.call_trio(ref=ext_ref, proband=bam_symlink, out_vcf=tmp_path / "out.vcf.gz", workdir=wd, threads=2)
+        assert unlink_spy.call_count == 0
+        assert ext_child.read_bytes() == ext_child_payload
+        assert recorded["assemble"] == [] and recorded["align"] == []
+
+        # Pre-existing outgoing symlink at wd/proband.bam (and .bai) when passing external proband must unlink before writing BAM
+        ext_bai = tmp_path / "keep_bai"
+        ext_bai.write_bytes(b"KEEPBAI")
+        bai_symlink = wd / "proband.bam.bai"
+        bai_symlink.symlink_to(ext_bai)
+        pb.call_trio(ref=ext_ref, proband=ext_child, out_vcf=tmp_path / "out_ok.vcf.gz", workdir=wd, threads=2)
+        assert ext_child.read_bytes() == ext_child_payload
+        assert ext_bai.read_bytes() == b"KEEPBAI"
+        assert bam_symlink.is_file() and not bam_symlink.is_symlink()
+        assert not bai_symlink.exists() and not bai_symlink.is_symlink()
+
     # 3. Stale outgoing symlink inside workdir targeting an external read-only ref still cleans up safely
     ro_dir = tmp_path / "ro_ref"
     ro_dir.mkdir()
